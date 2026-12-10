@@ -125,3 +125,42 @@ class TestFindAllLinearTargetModules:
         assert not any("model.visual.blocks" in m for m in matched)
         # merger survives
         assert any("model.visual.merger" in m for m in matched)
+
+
+class TupleRouter(nn.Linear):
+    """MoE router shape: subclasses nn.Linear but returns a tuple."""
+
+    def forward(self, hidden_states):
+        return hidden_states, hidden_states, hidden_states
+
+
+class MiniMoE(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.mlp = nn.Module()
+        self.mlp.gate = TupleRouter(8, 4)
+        self.mlp.router = TupleRouter(8, 4)
+        self.mlp.gate_proj = nn.Linear(8, 8)
+
+
+class TestRouterExclusion:
+    """MoE routers must not be auto-expanded: peft cannot wrap tuple outputs."""
+
+    def test_custom_linear_routers_are_skipped(self) -> None:
+        model = MiniMoE()
+        matched = find_all_linear_target_modules(model)
+
+        assert not any(m.endswith(".gate") for m in matched)
+        assert not any(m.endswith(".router") for m in matched)
+        # a plain projection with a similar name is still selected
+        assert "mlp.gate_proj" in matched
+
+    def test_plain_linear_gate_is_kept(self) -> None:
+        """A vanilla nn.Linear named `gate` returns a Tensor and stays eligible."""
+        model = nn.Module()
+        model.mlp = nn.Module()
+        model.mlp.gate = nn.Linear(8, 4)
+
+        matched = find_all_linear_target_modules(model)
+
+        assert "mlp.gate" in matched

@@ -114,6 +114,13 @@ def find_all_linear_target_modules(
     # injection to exclude output heads and prevent recursive LoRA nesting.
     ignore_layers = ["lm_head", "score", "v_head", "classifier",
                      "lora_a", "lora_b", "base_layer",]
+    # MoE routers subclass nn.Linear but return tuples (routing weights, logits,
+    # indices). peft assumes a Tensor output and raises
+    # "AttributeError: 'tuple' object has no attribute 'dtype'", so custom
+    # Linear subclasses registered as `gate` / `router` are left out of the
+    # automatic expansion. Plain nn.Linear gates keep their previous behaviour.
+    router_leaf_names = {"gate", "router"}
+    skipped_routers: List[str] = []
     matched_modules: List[str] = []
     for name, module in model.named_modules():
         if not isinstance(module, nn.Linear):
@@ -121,9 +128,23 @@ def find_all_linear_target_modules(
         name_lower = name.lower()
         if any(sub in name_lower for sub in ignore_layers):
             continue
+        if type(module) is not nn.Linear and name_lower.rsplit(".", 1)[-1] in router_leaf_names:
+            skipped_routers.append(name)
+            continue
         if _is_under_freeze(name, freeze_patterns or []):
             continue
         matched_modules.append(name)
+    if skipped_routers:
+        preview = ", ".join(skipped_routers[:5])
+        if len(skipped_routers) > 5:
+            preview += ", ..."
+        logger.warning(
+            "Skipped %d MoE router module(s) in the all-linear expansion (%s): "
+            "custom Linear subclasses return non-Tensor outputs, which peft cannot wrap. "
+            "List them explicitly in target_modules if LoRA on the router is intended.",
+            len(skipped_routers),
+            preview,
+        )
     return matched_modules
 
 
