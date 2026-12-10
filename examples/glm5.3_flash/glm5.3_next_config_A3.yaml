@@ -80,6 +80,11 @@ model:
   causal_conv1d_implementation: ascendc
   dsa_implementation: masked_fa
   indexer_implementation: lightning_indexer_v2
+  use_fused_vision_rope: true
+  # Retaining vision inputs through backward may increase peak memory.
+  retain_vision_inputs_until_backward: true
+  # Reuse received row counts when the ChunkMoE balanced-route conditions hold.
+  moe_reuse_received_rows: true
 
 features:
   swap_plan:

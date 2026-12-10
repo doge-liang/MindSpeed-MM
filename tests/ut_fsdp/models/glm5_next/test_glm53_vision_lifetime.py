@@ -51,7 +51,8 @@ def test_no_reference_retained_without_backward(output):
 
 
 @pytest.mark.parametrize("custom_loss", [False, True])
-def test_ordinary_lm_head_keeps_pixels_for_either_loss(custom_loss):
+@pytest.mark.parametrize("arch35", [False, True])
+def test_ordinary_lm_head_keeps_pixels_for_either_loss(custom_loss, arch35):
     # Execute the actual model's retention block with both returned outputs.
     path = (Path(__file__).resolve().parents[4]
             / "mindspeed_mm/fsdp/models/glm5_next/modeling_glm5_next.py")
@@ -69,7 +70,7 @@ def test_ordinary_lm_head_keeps_pixels_for_either_loss(custom_loss):
     pixels = torch.ones(4, 8)
     reference = weakref.ref(pixels)
     namespace = dict(self=SimpleNamespace(training=True, config=SimpleNamespace(
-        retain_vision_inputs_until_backward=True)), is_arch35=lambda: True,
+        retain_vision_inputs_until_backward=True)), is_arch35=lambda: arch35,
         _retain_vision_inputs_until_backward=load_retain(), logits=logits, loss=loss,
         pixel_values=pixels, pixel_values_videos=None)
     exec(compile(ast.Module(body=[block], type_ignores=[]), str(path), "exec"), namespace)

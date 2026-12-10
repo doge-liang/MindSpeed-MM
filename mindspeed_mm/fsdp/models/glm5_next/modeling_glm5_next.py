@@ -244,7 +244,7 @@ class Glm5NextTextExperts(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.num_experts = config.num_local_experts
-        self.reuse_received_rows = getattr(config, "moe_reuse_received_rows", False) and is_arch35()
+        self.reuse_received_rows = getattr(config, "moe_reuse_received_rows", False)
         self.hidden_dim = config.hidden_size
         self.intermediate_dim = config.moe_intermediate_size
         self.gate_up_proj = nn.Parameter(torch.empty(self.num_experts, 2 * self.intermediate_dim, self.hidden_dim))
@@ -2671,16 +2671,17 @@ def rotate_half(x):
 def apply_rotary_pos_emb_vision(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, use_fused: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Preserve the validated GLM vision BF16 path without changing other devices
-    # or layouts. RotaryMul consumes [tokens, heads, head_dim] directly.
+    # RotaryMul consumes [tokens, heads, head_dim] directly on supported NPUs.
+    # FSDP mixed precision may cast the positional inputs to BF16 before
+    # entering a vision block. Keep the opt-in fallback on every device.
     if (
         use_fused
-        and is_arch35()
         and IS_NPU_AVAILABLE
         and q.device.type == "npu"
         and k.device == cos.device == sin.device == q.device
         and q.dtype == k.dtype == torch.bfloat16
-        and cos.dtype == sin.dtype == torch.float32
+        and cos.dtype == sin.dtype
+        and cos.dtype in (torch.bfloat16, torch.float32)
         and q.ndim == 3
         and q.shape == k.shape
         and q.shape[-1] == 64
@@ -3284,7 +3285,10 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             enabled = getattr(model_args, name, False)
             if type(enabled) is not bool:
                 raise ValueError(f"model.{name} must be a boolean.")
-            if enabled and not is_arch35():
+            # Only this option selects a separate Triton kernel and launch policy
+            # for Ascend 950PR&950DT products. The other options use device-independent logic or
+            # the shared NPU RotaryMul operator with its runtime input checks.
+            if name == "kda_fp32_rmsnorm_gated" and enabled and not is_arch35():
                 raise ValueError(f"model.{name} is supported only on Ascend 950PR&950DT products.")
             setattr(transformer_config, name, enabled)
             setattr(transformer_config.text_config, name, enabled)
@@ -3456,7 +3460,7 @@ class Glm5NextForConditionalGeneration(Glm5NextPreTrainedModel, GenerationMixin)
             loss = gather_forward_split_backward(loss.unsqueeze(0), ps.get_cp_group(), dim=0)
             loss = loss.sum()
 
-        if self.training and getattr(self.config, "retain_vision_inputs_until_backward", False) and is_arch35():
+        if self.training and getattr(self.config, "retain_vision_inputs_until_backward", False):
             _retain_vision_inputs_until_backward(
                 logits if logits is not None else loss, pixel_values, pixel_values_videos
             )

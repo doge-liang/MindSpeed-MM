@@ -12,7 +12,7 @@ class ReplayConfigTest(unittest.TestCase):
     def setUp(self):
         root = Path(__file__).resolve().parents[3]
         path = root / "mindspeed_mm/fsdp/models/glm5_next/modeling_glm5_next.py"
-        tree = ast.parse(path.read_text())
+        tree = ast.parse(path.read_text(encoding="utf-8"))
         model = next(node for node in tree.body
                      if isinstance(node, ast.ClassDef) and node.name == "Glm5NextForConditionalGeneration")
         function = next(node for node in model.body
@@ -68,20 +68,48 @@ class ReplayConfigTest(unittest.TestCase):
         self.apply()
         self.assertFalse(self.config.vision_config.use_fused_vision_rope)
 
-    def test_vision_rope_rejects_non_boolean_setting(self):
-        with self.assertRaisesRegex(ValueError, "must be a boolean"):
-            self.overwrite(self.config, SimpleNamespace(use_fused_vision_rope="false"), SimpleNamespace())
-
-    def test_a3_keeps_defaults_and_rejects_a5_only_options(self):
-        self.is_arch35.return_value = False
-        self.config.vision_config = SimpleNamespace()
-        result = self.apply()
+    def test_optimization_options_reject_non_boolean_settings(self):
         for name in ("use_fused_vision_rope", "retain_vision_inputs_until_backward",
                      "moe_reuse_received_rows", "kda_fp32_rmsnorm_gated"):
-            with self.subTest(name=name):
-                self.assertFalse(getattr(result.text_config, name))
-                with self.assertRaisesRegex(ValueError, "only on Ascend 950PR"):
+            for value in ("false", 1, None):
+                with self.subTest(name=name, value=value):
+                    with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                        self.overwrite(self.config, SimpleNamespace(**{name: value}), SimpleNamespace())
+
+    def test_device_independent_options_can_be_enabled_and_reset_on_a3_and_a5(self):
+        self.config.vision_config = SimpleNamespace()
+        names = ("use_fused_vision_rope", "retain_vision_inputs_until_backward", "moe_reuse_received_rows")
+        for arch35 in (False, True):
+            self.is_arch35.return_value = arch35
+            for name in names:
+                with self.subTest(arch35=arch35, name=name):
+                    self.apply()
                     self.overwrite(self.config, SimpleNamespace(**{name: True}), SimpleNamespace())
+                    for config in (self.config, self.config.text_config, self.config.vision_config):
+                        self.assertTrue(getattr(config, name))
+                        self.assertFalse(config.kda_fp32_rmsnorm_gated)
+                    self.apply()
+                    for config in (self.config, self.config.text_config, self.config.vision_config):
+                        self.assertFalse(getattr(config, name))
+
+    def test_fp32_rmsnorm_retains_its_own_architecture_requirement(self):
+        args = SimpleNamespace(kda_fp32_rmsnorm_gated=True)
+        self.is_arch35.return_value = False
+        self.assertFalse(self.apply().text_config.kda_fp32_rmsnorm_gated)
+        with self.assertRaisesRegex(ValueError, "kda_fp32_rmsnorm_gated.*only on Ascend 950PR"):
+            self.overwrite(self.config, args, SimpleNamespace())
+        self.is_arch35.return_value = True
+        self.overwrite(self.config, args, SimpleNamespace())
+        self.assertTrue(self.config.text_config.kda_fp32_rmsnorm_gated)
+
+    def test_a5_can_still_enable_all_four_options_together(self):
+        names = ("use_fused_vision_rope", "retain_vision_inputs_until_backward",
+                 "moe_reuse_received_rows", "kda_fp32_rmsnorm_gated")
+        self.config.vision_config = SimpleNamespace()
+        self.overwrite(self.config, SimpleNamespace(**dict.fromkeys(names, True)), SimpleNamespace())
+        for config in (self.config, self.config.text_config, self.config.vision_config):
+            for name in names:
+                self.assertTrue(getattr(config, name))
 
 
 if __name__ == "__main__":
