@@ -35,7 +35,7 @@ from torch.distributed.checkpoint.state_dict import (
 from torch.distributed.checkpoint.stateful import Stateful
 
 from mindspeed_mm.fsdp.distributed.parallel_state import get_parallel_state
-from mindspeed_mm.fsdp.utils.device import empty_cache, get_dist_comm_backend, synchronize
+from mindspeed_mm.fsdp.utils.device import IS_DEVICE_AVAILABLE, empty_cache, get_dist_comm_backend, synchronize
 from mindspeed_mm.fsdp.checkpoint.checkpointer import CheckpointerBase
 from mindspeed_mm.fsdp.checkpoint.utils import (
     get_checkpoint_name,
@@ -187,8 +187,26 @@ class DistributedCheckpointer(CheckpointerBase):
     """
 
     dcp_save_future: Optional[Any] = None
-    # Dedicated process group for async saves (created on first use)
+    _sync_process_group: Optional[Any] = None
     _async_process_group: Optional[Any] = None
+    _process_group_world: Optional[Any] = None
+
+    @classmethod
+    def _get_dcp_process_group(cls, save_async: bool = False) -> Optional[Any]:
+        """Return a cached CPU-capable process group for sync or async DCP operations."""
+        if not dist.is_initialized() or dist.group.WORLD is None:
+            return None
+        if cls._process_group_world is not dist.group.WORLD:
+            cls._sync_process_group = None
+            cls._async_process_group = None
+            cls._process_group_world = dist.group.WORLD
+        attr = "_async_process_group" if save_async else "_sync_process_group"
+        group = getattr(cls, attr)
+        if group is None:
+            backend = get_dist_comm_backend(cpu=True) if IS_DEVICE_AVAILABLE else "gloo"
+            group = dist.new_group(backend=backend)
+            setattr(cls, attr, group)
+        return group
 
     @classmethod
     def save(
@@ -345,7 +363,7 @@ class DistributedCheckpointer(CheckpointerBase):
             dcp.load(
                 state_dict=load_state,
                 storage_reader=storage_reader,
-                process_group=process_group,
+                process_group=process_group if process_group is not None else cls._get_dcp_process_group(),
                 planner=ProgressLoadPlanner(allow_partial_load=not load_strict),
             )
         # Note: further per-param DTensor alignment and device fixes happen inside OptimizerState.load_state_dict
@@ -366,10 +384,6 @@ class DistributedCheckpointer(CheckpointerBase):
     ) -> None:
         """Execute DCP save with optional async support."""
         if save_async:
-            # Lazily create a dedicated process group for async DCP saves
-            if cls._async_process_group is None:
-                cls._async_process_group = dist.new_group(backend=get_dist_comm_backend(cpu=True))
-
             if cls.dcp_save_future is not None:
                 if not cls.dcp_save_future.done():
                     print_rank(logger.info, "Waiting for previous DCP saving session to end...")
@@ -381,18 +395,20 @@ class DistributedCheckpointer(CheckpointerBase):
             cls.dcp_save_future = dcp.async_save(
                 state_dict=save_state,
                 storage_writer=storage_writer,
-                process_group=cls._async_process_group,
+                process_group=cls._get_dcp_process_group(save_async=True),
             )
         else:
             dcp.save(
                 state_dict=save_state,
                 storage_writer=storage_writer,
+                process_group=cls._get_dcp_process_group(),
             )
             if dist.is_initialized():
                 dist.barrier()
             gc.collect()
-            empty_cache()
-            synchronize()
+            if IS_DEVICE_AVAILABLE:
+                empty_cache()
+                synchronize()
 
     @staticmethod
     def _write_tracker(path: str, iteration: int) -> None:
