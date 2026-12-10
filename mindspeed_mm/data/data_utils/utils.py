@@ -340,14 +340,15 @@ class ImageProcesser:
             max_dynamic_patch=6,
             use_thumbnail=False,
             transform_size=None,
+            pipeline_image_size=None,
             **kwargs,
     ):
         self.num_frames = num_frames
         self.image_transforms = get_transforms(
-            is_video=False, train_pipeline=train_pipeline, transform_size=transform_size
+            is_video=False, train_pipeline=train_pipeline, image_size=pipeline_image_size, transform_size=transform_size
         )
         self.video_transforms = get_transforms(
-            is_video=True, train_pipeline=train_pipeline, transform_size=transform_size
+            is_video=True, train_pipeline=train_pipeline, image_size=pipeline_image_size, transform_size=transform_size
         )
         self.train_pipeline = train_pipeline
         self.image_reader_type = image_reader_type

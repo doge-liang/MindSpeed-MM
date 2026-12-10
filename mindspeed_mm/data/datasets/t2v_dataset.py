@@ -360,11 +360,6 @@ class DynamicVideoTextDataset(MMBaseDataset):
             frame_interval=self.frame_interval,
             train_pipeline=self.train_pipeline,
         )
-        self.image_processer = ImageProcesser(
-            num_frames=self.num_frames,
-            train_pipeline=self.train_pipeline,
-            image_reader_type=self.image_reader_type,
-        )
 
         if "video_mask_ratios" in kwargs:
             self.video_mask_generator = MaskGenerator(kwargs["video_mask_ratios"])
@@ -402,15 +397,24 @@ class DynamicVideoTextDataset(MMBaseDataset):
             video = self.video_processer(vframes, num_frames=num_frames, frame_interval=frame_interval,
                                          image_size=image_size)  # T C H W
         else:
-            # loading
-            image = pil_loader(video_or_image_path)
+            if not (self.train_pipeline or {}).get("image"):
+                raise ValueError("Dynamic T2V image samples require a non-empty train_pipeline.image.")
+            height, width = image_size
+            image_processer = ImageProcesser(
+                num_frames=num_frames,
+                train_pipeline=self.train_pipeline,
+                image_reader_type=self.image_reader_type,
+                transform_size={"max_height": height, "max_width": width, "max_hxw": height * width},
+                pipeline_image_size=image_size,
+            )
+            video = image_processer(video_or_image_path)
+            expected_shape = (num_frames, height, width)
+            if video.shape[1:] != expected_shape:
+                raise ValueError(
+                    f"Dynamic T2V image output has (T, H, W)={tuple(video.shape[1:])}, "
+                    f"expected {expected_shape}. Check train_pipeline.image."
+                )
             video_fps = IMG_FPS
-
-            # transform
-            image = self.image_processer(image)
-
-            # repeat
-            video = image.unsqueeze(0)
 
         return video, video_fps
 
