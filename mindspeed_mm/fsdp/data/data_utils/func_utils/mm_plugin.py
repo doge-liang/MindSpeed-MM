@@ -19,7 +19,7 @@ import os
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
-from typing import TYPE_CHECKING, Optional, TypedDict, Union, BinaryIO, Literal, List, Dict, Tuple, TypeVar, Any
+from typing import TYPE_CHECKING, Optional, TypedDict, Union, BinaryIO, Literal, List, Dict, Tuple, TypeVar, Any, Iterable
 
 import av
 import numpy as np
@@ -140,6 +140,18 @@ class MMPluginMixin:
 
         if self.audio_token is not None and feature_extractor is None:
             raise ValueError("Audio feature extractor was not found, please check and update your model file.")
+
+    def validate_input_ids(
+            self,
+            input_ids: List[int],
+            untruncated_input_ids: Iterable[int],
+            images: List["ImageInput"],
+            videos: List["VideoInput"],
+            audios: List["AudioInput"],
+            tokenizer: "PreTrainedTokenizer",
+    ) -> Optional[str]:
+        r"""Return an error message when truncation makes multimodal inputs inconsistent."""
+        return None
 
     @staticmethod
     def _validate_messages(
@@ -1658,6 +1670,70 @@ class MiniMaxM3VLPlugin(BasePlugin):
         return messages
 
 
+@dataclass
+class PixtralPlugin(BasePlugin):
+    @override
+    def validate_input_ids(
+            self,
+            input_ids: List[int],
+            untruncated_input_ids: Iterable[int],
+            images: List["ImageInput"],
+            videos: List["VideoInput"],
+            audios: List["AudioInput"],
+            tokenizer: "PreTrainedTokenizer",
+    ) -> Optional[str]:
+        if not images:
+            return None
+
+        image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        expected = sum(token_id == image_token_id for token_id in untruncated_input_ids)
+        actual = sum(token_id == image_token_id for token_id in input_ids)
+        if actual != expected:
+            return (
+                "Pixtral image tokens were truncated: "
+                f"expected {expected} image tokens for {len(images)} image(s), got {actual}."
+            )
+        return None
+
+    @override
+    def process_messages(
+            self,
+            messages: List[Dict[str, str]],
+            images: List["ImageInput"],
+            videos: List["VideoInput"],
+            audios: List["AudioInput"],
+            processor: Optional["MMProcessor"],
+    ) -> List[Dict[str, str]]:
+        self._validate_input(processor, images, videos, audios)
+        self._validate_messages(messages, images, videos, audios)
+        messages = deepcopy(messages)
+        if not images:
+            return messages
+        if self.expand_mm_tokens:
+            mm_inputs = self._get_mm_inputs(images, videos, audios, processor)
+            if "image_sizes" not in mm_inputs:
+                raise ValueError("Pixtral image processor did not return `image_sizes`.")
+            image_sizes = iter(mm_inputs["image_sizes"].tolist())
+            image_break_token = processor.image_break_token
+            image_end_token = processor.image_end_token
+        for message in messages:
+            content = message["content"]
+            while IMAGE_PLACEHOLDER in content:
+                if self.expand_mm_tokens:
+                    patch_size = processor.patch_size * getattr(processor, "spatial_merge_size", 1)
+                    height, width = next(image_sizes)
+                    num_height_tokens = height // patch_size
+                    num_width_tokens = width // patch_size
+                    row_tokens = self.image_token * num_width_tokens
+                    replace_str = (row_tokens + image_break_token) * (num_height_tokens - 1)
+                    replace_str += row_tokens + image_end_token
+                else:
+                    replace_str = self.image_token
+                content = content.replace(IMAGE_PLACEHOLDER, replace_str, 1)
+            message["content"] = content
+        return messages
+
+
 PLUGINS = {
     "base": BasePlugin,
     "qwen2_vl": Qwen2VLPlugin,
@@ -1670,6 +1746,7 @@ PLUGINS = {
     "kimi_k3": KimiK3Plugin,
     "step3_vl": Step3VLPlugin,
     "minimax_m3_vl": MiniMaxM3VLPlugin,
+    "pixtral": PixtralPlugin,
 }
 
 

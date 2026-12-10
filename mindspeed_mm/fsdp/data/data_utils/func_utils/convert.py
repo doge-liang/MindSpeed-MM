@@ -854,11 +854,39 @@ class SupervisedDatasetProcessor(DatasetProcessor):
             audios: List["AudioInput"],
             tools: List[str],
     ) -> Tuple[List[int], List[int]]:
+        input_ids, labels, _ = self._encode_data_example_with_validation(
+            prompt=prompt,
+            response=response,
+            system=system,
+            images=images,
+            videos=videos,
+            audios=audios,
+            tools=tools,
+        )
+        return input_ids, labels
+
+    def _encode_data_example_with_validation(
+            self,
+            prompt: List[Dict[str, str]],
+            response: List[Dict[str, str]],
+            system: Optional[str],
+            images: List["ImageInput"],
+            videos: List["VideoInput"],
+            audios: List["AudioInput"],
+            tools: List[str],
+    ) -> Tuple[List[int], List[int], Optional[str]]:
         messages = self.template.mm_plugin.process_messages(prompt + response, images, videos, audios, self.processor)
         input_ids, labels = self.template.mm_plugin.process_token_ids(
             [], [], images, videos, audios, self.tokenizer, self.processor
         )
         encoded_pairs = self.template.encode_multiturn(self.tokenizer, messages, system, tools)
+        # Snapshot the prefix before input_ids changes; validators consume the rest lazily.
+        untruncated_input_ids = chain(
+            tuple(input_ids),
+            chain.from_iterable(chain.from_iterable(encoded_pairs)),
+            (self.tokenizer.eos_token_id,) if self.template.efficient_eos else (),
+        )
+
         total_length = len(input_ids) + (1 if self.template.efficient_eos else 0)
         if self.data_args.mask_history:
             encoded_pairs = encoded_pairs[::-1]  # high priority for last turns
@@ -901,7 +929,15 @@ class SupervisedDatasetProcessor(DatasetProcessor):
             input_ids += [self.tokenizer.eos_token_id]
             labels += [self.tokenizer.eos_token_id]
 
-        return input_ids, labels
+        validation_error = self.template.mm_plugin.validate_input_ids(
+            input_ids=input_ids,
+            untruncated_input_ids=untruncated_input_ids,
+            images=images,
+            videos=videos,
+            audios=audios,
+            tokenizer=self.tokenizer,
+        )
+        return input_ids, labels, validation_error
 
     def preprocess_dataset(self, examples: Dict[str, List[Any]]) -> Dict[str, List[Any]]:
         # build inputs with format `<bos> X Y <eos>` and labels with format `<ignore> ... <ignore> Y <eos>`
@@ -927,7 +963,7 @@ class SupervisedDatasetProcessor(DatasetProcessor):
             tool_schema = []
             if '_tools' in examples:
                 tool_schema = examples['_tools'][i]
-            input_ids, labels = self._encode_data_example(
+            input_ids, labels, validation_error = self._encode_data_example_with_validation(
                 prompt=examples["_prompt"][i],
                 response=examples["_response"][i],
                 system=examples["_system"][i],
@@ -936,6 +972,9 @@ class SupervisedDatasetProcessor(DatasetProcessor):
                 audios=examples["_audios"][i] or [],
                 tools=tool_schema,
             )
+            if validation_error is not None:
+                logger.warning_rank0(f"Dropped invalid example: {validation_error}")
+                continue
             model_inputs["input_ids"].append(input_ids)
             model_inputs["attention_mask"].append([1] * len(input_ids))
             model_inputs["labels"].append(labels)
@@ -1225,7 +1264,7 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
             if "_tools" in examples:
                 tool_schema = examples['_tools'][i]
 
-            input_ids, labels = self._encode_data_example(
+            input_ids, labels, validation_error = self._encode_data_example_with_validation(
                 prompt=examples["_prompt"][i],
                 response=examples["_response"][i],
                 system=examples["_system"][i],
@@ -1234,6 +1273,9 @@ class PackedSupervisedDatasetProcessor(SupervisedDatasetProcessor):
                 audios=examples["_audios"][i] or [],
                 tools=tool_schema
             )
+            if validation_error is not None:
+                logger.warning_rank0(f"Dropped invalid example: {validation_error}")
+                continue
             length = len(input_ids)
             if length > self.data_args.cutoff_len:
                 logger.warning_rank0(f"Dropped lengthy example with length {length} > {self.data_args.cutoff_len}.")
@@ -1426,13 +1468,18 @@ def load_tokenizer(model_args: "ProcessorArguments") -> "TokenizerModule":
         local_files_only=True,
         trust_remote_code=model_args.trust_remote_code,
     )
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_args.model_name_or_path,
+    tokenizer_kwargs = dict(
         use_fast=model_args.use_fast_tokenizer,
         split_special_tokens=model_args.split_special_tokens,
         padding_side="right",
         local_files_only=True,
         trust_remote_code=model_args.trust_remote_code,
+    )
+    if getattr(model_args, "fix_mistral_regex", False):
+        tokenizer_kwargs["fix_mistral_regex"] = True
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_args.model_name_or_path,
+        **tokenizer_kwargs,
     )
 
     try:

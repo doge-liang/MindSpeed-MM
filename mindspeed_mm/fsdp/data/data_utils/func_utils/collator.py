@@ -304,6 +304,8 @@ class MultiModalDataCollatorForSeq2Seq(DataCollatorForSeq2Seq):
             # remove shift offset for postion ids
             if packed_postion_ids is not None:
                 features["position_ids"] = postprocess_position_ids(features["position_ids"], packed_postion_ids)
+        elif packed_postion_ids is not None:
+            features["position_ids"] = packed_postion_ids
 
         if (
             self.model is not None

@@ -92,3 +92,8 @@ class ProcessorArguments(BaseArguments):
         default=False,
         metadata={"help": "Trust remote code for Huggingface."},
     )
+    fix_mistral_regex: bool = field(
+        default=False,
+        metadata={
+            "help": "Whether or not to fix the Mistral tokenizer's regex issue (specifically for Mistral/Mixtral models with incorrect spaces)."},
+    )
