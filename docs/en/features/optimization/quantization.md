@@ -17,18 +17,15 @@ Low-precision quantization depends on FSDPTurbo and torchao/torchao-ascend, whic
 # 1. Install FSDPTurbo (the quantization converters of MindSpeed MM are registered by it)
 git clone https://gitcode.com/Ascend/FSDPTurbo.git
 cd FSDPTurbo
-pip install -e .
+pip install -e . --no-deps
 cd ..
 
 # 2. Install torchao and torchao-ascend (low-precision quantization kernel implementations)
-pip install torchao==0.18.0
-git clone --depth 1 -b TorchAO-Ascend-CI-1114 https://gitcode.com/Ascend/torchao-ascend.git
-cd torchao-ascend
-pip install -e . --no-build-isolation --no-deps
-cd ..
+pip3 install torchao==0.18.0
+pip3 install --no-deps https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/torchao_ascend-0.18.0.dev20261129160855-py3-none-any.whl
 ```
 
-> Note: FSDPTurbo is responsible for converter registration and quantization interfaces, and `torchao-ascend` provides the `torchao_npu` quantization kernels; both must be installed. The pyproject of `torchao-ascend` declares `torch>=2.11.0`. If the current environment uses torch 2.10, keep `--no-deps` to avoid upgrading torch; for a brand-new environment, it is recommended to use a version that matches torch/torch-npu 2.11.
+> Note: FSDPTurbo is responsible for converter registration and quantization interfaces, and `torchao-ascend` (Python package `torchao_ascend`, formerly named `torchao_npu`) provides the quantization kernels; both must be installed. If you previously installed `torchao_npu` from source following an older version of this guide, run `pip uninstall torchao_npu` first so that the two kernel sets do not coexist. This wheel declares `torch==2.11.0` and `torch-npu==2.11.0.*`. If the current environment uses torch 2.10, keep `--no-deps` to avoid upgrading torch; for a brand-new environment, it is recommended to use a version that matches torch/torch-npu 2.11. Keep `--no-deps` for the FSDPTurbo install as well, to prevent its transformers dependency from overriding the version required by MindSpeed-MM.
 
 ## How to Use
 

@@ -19,6 +19,7 @@
   - [准备工作](#1-准备工作)
   - [配置参数](#2-配置参数)
   - [启动微调](#3-启动微调)
+  - [低精度训练（mxfp8）](#4-低精度训练mxfp8)
 - [环境变量声明](#环境变量声明)
 
 ## 版本说明
@@ -202,6 +203,20 @@ loss计算方式差异会对训练效果造成不同的影响，在启动训练�
 
 ```shell
 bash examples/qwen3vl/finetune_qwen3vl_30B_v1.sh
+```
+
+<a id="jump4.4"></a>
+
+### 4. 低精度训练（mxfp8）
+
+本目录提供 mxfp8 低精度训练示例，脚本为`examples/qwen3vl/finetune_qwen3vl_30B_v1_A5_mxfp8.sh`，对应配置文件为`examples/qwen3vl/qwen3vl_30B_config_v1_A5_mxfp8.yaml`。
+
+mxfp8 依赖 FSDPTurbo 与 torchao/torchao-ascend，使用前请先按[低精度训练指南](../../docs/zh/features/optimization/quantization.md)的「前置依赖」章节完成安装；未安装时启动会因量化 converter 转换失败而退出。
+
+在代码仓根目录（MindSpeed-MM）下执行以下命令启动：
+
+```shell
+bash examples/qwen3vl/finetune_qwen3vl_30B_v1_A5_mxfp8.sh
 ```
 
 <a id="jump10"></a>

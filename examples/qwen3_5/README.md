@@ -23,6 +23,7 @@
   - [配置参数](#2-配置参数)
   - [启动微调](#3-启动微调)
   - [LoRA 微调](#4-lora-微调)
+  - [低精度训练（mxfp8）](#5-低精度训练mxfp8)
 - [环境变量声明](#环境变量声明)
 - [注意事项](#注意事项)
 
@@ -428,6 +429,20 @@ bash examples/qwen3_5/finetune_qwen3_5_xxB.sh
 【并行策略调整建议】
 
 开启 LoRA 后，基础模型参数全部冻结，仅 LoRA 适配器参数参与训练，可训练参数量相比全量微调大幅下降，梯度与优化器状态的显存占用也随之显著降低。因此，建议结合可训练参数的实际体量重新评估 `parallel` 模块中的并行切分策略，而不必沿用全量微调的配置。例如，yaml配置文件中的 `fully_shard_parallel_size` 不必保持为 `auto`（即在全部设备上切分参数），可结合显存情况显式指定较小的切分度，以减少参数切分引入的通信开销；对于 MoE 类模型，LoRA 微调时可以根据实际情况将 `EP` 开至很低甚至无需开启。
+
+<a id="jump4.5"></a>
+
+### 5. 低精度训练（mxfp8）
+
+本目录提供 mxfp8 低精度训练示例，脚本为`examples/qwen3_5/finetune_qwen3_5_27B_A5_mxfp8.sh`，对应配置文件为`examples/qwen3_5/qwen3_5_27B_config_A5_mxfp8.yaml`。
+
+mxfp8 依赖 FSDPTurbo 与 torchao/torchao-ascend，使用前请先按[低精度训练指南](../../docs/zh/features/optimization/quantization.md)的「前置依赖」章节完成安装；未安装时启动会因量化 converter 转换失败而退出。
+
+在代码仓根目录（MindSpeed-MM）下执行以下命令启动：
+
+```shell
+bash examples/qwen3_5/finetune_qwen3_5_27B_A5_mxfp8.sh
+```
 
 <a id="jump10"></a>
 
