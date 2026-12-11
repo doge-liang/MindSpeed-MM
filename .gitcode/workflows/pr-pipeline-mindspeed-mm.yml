@@ -230,7 +230,7 @@ stages:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [ self-hosted, mindspeed_mm, npu=4 ]
         container:
-          image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-mindspeed-mm:v26.1.0-cann9.0.0-torch_npu2.7.1.post6-910b-openeuler24.03-py3.11-aarch64-ci-0824
+          image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-mindspeed-mm:v26.3.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12-aarch64-ci-1211
         steps:
           - name: Checkout
             uses: checkout
@@ -253,7 +253,7 @@ stages:
         if: ${{ jobs.Detect_file_changes.outputs.need_build_ut == 'yes' }}
         runs-on: [ self-hosted, mindspeed_mm, npu=8 ]
         container:
-          image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-mindspeed-mm:v26.1.0-cann9.0.0-torch_npu2.7.1.post6-910b-openeuler24.03-py3.11-aarch64-ci-0824
+          image: swr.cn-north-4.myhuaweicloud.com/mindspeed/pr-mindspeed-mm:v26.3.0-cann9.2.0-torch_npu2.10.0.post7-910b-openeuler24.03-py3.12-aarch64-ci-1211
         steps:
           - name: Checkout
             uses: checkout
