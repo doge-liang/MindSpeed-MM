@@ -76,11 +76,11 @@ Download the corresponding model weights from the Hugging Face (HF) library:
 
 > [!NOTE]
 >
-> If you cannot access the HuggingFace community download resources properly, it is recommended to download from ModelScope. Pay attention to the correctness and security of the files to be downloaded.
+> If you cannot access the Hugging Face community download resources properly, it is recommended to download from ModelScope. Pay attention to the correctness and security of the files to be downloaded.
 
-- Model address: [Qwen3-VL-*B](https://huggingface.co/collections/Qwen/qwen3-vl-68d2a7c1b8a8afce4ebd2dbe).
+- Model address: [Qwen3-VL-*B](https://huggingface.co/collections/Qwen/qwen3-vl-68d2a7c1b8a8afce4ebd2dbe)
 
- Save the downloaded model weights to the local `ckpt/hf_path/Qwen3-VL-*B-Instruct` directory. (   indicates the corresponding size.)
+ Save the downloaded model weights to the local `ckpt/hf_path/Qwen3-VL-*B-Instruct` directory. ( `*` indicates the corresponding size.)
 
 If you use the meta init of FSDP2 to initialize the model, complete the following weight conversion first:
 
@@ -153,7 +153,7 @@ data:
       cache_dir: ./data/cache_dir
 ```
 
-If you need to load a large amount of data, you can use streaming loading. Modify the `sampler_type` field in `qwen3vl_full_sft_xxB.yaml` and add the `streaming` field. (Note: with streaming loading, currently only `num_workers=0` is supported, data is processed by a single process, performance may fluctuate, and resumable training is not supported.)
+If you need to load a large amount of data, you can use streaming loading. Modify the `sampler_type` field in `qwen3vl_full_sft_xxB.yaml` and add the `streaming` field. (Note: With streaming loading, currently only `num_workers=0` is supported. Data is processed by a single process, performance may fluctuate, and resumable training is not supported.)
 
 ```yaml
 data:
@@ -172,7 +172,7 @@ you can change whether each module is frozen by configuring the `freeze` field o
 
 **MoE Acceleration Configuration**
 
-Enabling MoE fusion can improve model training performance. To enable it, change the `use_npu_fused_moe` field in `qwen3vl_full_sft_xxB.yaml` to `true`
+Enabling MoE fusion can improve model training performance. To enable it, change the `use_npu_fused_moe` field in `qwen3vl_full_sft_xxB.yaml` to `true`.
 
 Note: the FusedMoE feature depends on a newer version. For the download link and installation method of the new version, see the [Environment Preparation](#1-environment-preparation) section.
 
@@ -185,7 +185,7 @@ To enable expert parallelism, set `expert_parallel_size` > 1 in the `fsdp2_confi
 expert_parallel_size: 16
 ```
 
-Note: the degree of expert parallelism must be divisible by the number of experts in the model.
+Note: The expert parallelism degree must divide the number of experts.
 
 **Sequence Parallelism Configuration**
 
@@ -432,19 +432,19 @@ After the model and data encryption is complete and the encrypted HF weights are
 
 | Environment Variable | Description | Value Description |
 |-------------------------------|--------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
-| `ASCEND_SLOG_PRINT_TO_STDOUT` | Whether to enable log printing | `0`: Disable log printing to the screen<br>`1`: Enable log printing to the screen |
-| `ASCEND_GLOBAL_LOG_LEVEL` | Sets the log level of application logs and the log level of each module. Only debug logs are supported | `0`: DEBUG level<br>`1`: INFO level<br>`2`: WARNING level<br>`3`: ERROR level<br>`4`: NULL level, no logs are output |
-| `TASK_QUEUE_ENABLE` | Controls the level of the task_queue operator delivery queue optimization | `0`: Disabled<br>`1`: Enable Level 1 optimization<br>`2`: Enable Level 2 optimization |
-| `COMBINED_ENABLE` | Sets the combined flag. Setting it to 0 disables this function; setting it to 1 enables it, which is used to optimize scenarios of two non-consecutive combined operators | `0`: Disabled<br>`1`: Enabled |
-| `CPU_AFFINITY_CONF` | Controls the processor affinity of CPU-side operator tasks, that is, binds tasks to cores | `0` or not set: Core binding is not enabled<br>`1`: Enable coarse-grained core binding<br>`2`: Enable fine-grained core binding |
-| `HCCL_CONNECT_TIMEOUT` | Limits the timeout waiting time of the socket connection establishment process between different devices | Must be configured as an integer in the range `[120,7200]`, the default value is `120`, in `s` |
-| `PYTORCH_NPU_ALLOC_CONF` | Controls the behavior of the caching allocator | `expandable_segments:<value>`: Enables the expandable segments function of the memory pool, that is, the virtual memory feature |
-| `HCCL_EXEC_TIMEOUT` | Controls the synchronous waiting time during execution between devices. Within this configuration time, each device process waits for other devices to complete communication synchronization | Must be configured as an integer in the range `[68,17340]`, the default value is `1800`, in `s` |
-| `ACLNN_CACHE_LIMIT` | Configures the number of operator information entries cached on the Host side by the single-operator execution API | Must be configured as an integer in the range `[1, 10,000,000]`, the default value is `10000` |
-| `TOKENIZERS_PARALLELISM` | Controls the behavior of the tokenizer in the HF transformers library in a multi-threaded environment | `False`: Disable parallel tokenization<br>`True`: Enable parallel tokenization |
-| `MULTI_STREAM_MEMORY_REUSE` | Configures whether multi-stream memory reuse is enabled | `0`: Disable multi-stream memory reuse<br>`1`: Enable multi-stream memory reuse |
-| `NPU_ASD_ENABLE` | Controls whether to enable the feature value detection function of TorchNPU | `0` or not set: Feature value detection is disabled<br>`1`: Enable feature value detection, only exception logs are printed without alarms<br>`2`: Enable feature value detection and raise alarms<br>`3`: Enable feature value detection and raise alarms, and the process data is also recorded in info-level logs on the device side |
-| `ASCEND_LAUNCH_BLOCKING` | Controls whether to enable the synchronous mode when operators are executed | `0`: Execute in asynchronous mode<br>`1`: Force operators to run in synchronous mode |
-| `NPUS_PER_NODE` | Configures the number of NPUs used on a compute node | Integer value (such as `1`, `8`, etc.) |
+| `ASCEND_SLOG_PRINT_TO_STDOUT` | Whether to enable log printing.                                                           | `0`: Disable log printing to the screen.<br>`1`: Enable log printing to the screen.                                                                   |
+| `ASCEND_GLOBAL_LOG_LEVEL`     | Sets the log level of application logs and the log level of each module. Only debug logs are supported.                             | `0`: DEBUG level<br>`1`: INFO level<br>`2`: WARNING level<br>`3`: ERROR level<br>`4`: NULL level, no logs are output |
+| `TASK_QUEUE_ENABLE`           | Controls the level of the task_queue operator delivery queue optimization.                                    | `0`: Disabled<br>`1`: Enable level-1 optimization.<br>`2`: Enable level-2 optimization.                                              |
+| `COMBINED_ENABLE`             | Sets the combined flag. Setting it to 0 disables this function; setting it to 1 enables it, which is used to optimize scenarios of two non-consecutive combined operators. | `0`: Disabled<br>`1`: Enabled                                                                           |
+| `CPU_AFFINITY_CONF`           | Controls the processor affinity of CPU-side operator tasks, that is, binds tasks to cores.                                    | `0` or not set: Core binding is not enabled<br>`1`: Enable coarse-grained core binding.<br>`2`: Enable fine-grained core binding.                                     |
+| `HCCL_CONNECT_TIMEOUT`        | Limits the timeout interval of the socket connection establishment process between different devices.                                  | Must be configured as an integer in the range `[120,7200]`. The default value is `120`, in `s`.                                                     |
+| `PYTORCH_NPU_ALLOC_CONF`      | Controls the behavior of the caching allocator.                                                          | `expandable_segments:<value>`: Enables the expandable segments function of the memory pool, that is, the virtual memory feature.                                            |
+| `HCCL_EXEC_TIMEOUT`           | Controls the synchronous waiting time during execution between devices. Within this configuration time, each device process waits for other devices to complete communication synchronization.         | Must be configured as an integer in the range `[68,17340]`. The default value is `1800`, in `s`.                                                    |
+| `ACLNN_CACHE_LIMIT`           | Configures the number of operator information entries cached on the host side by the single-operator execution API.                                  | Must be configured as an integer in the range `[1, 10,000,000]`. The default value is `10000`.                                                    |
+| `TOKENIZERS_PARALLELISM`      | Controls the behavior of the tokenizer in the Hugging Face transformers library in a multi-threaded environment.    | `False`: Disable parallel tokenization.<br>`True`: Enable parallel tokenization.                                                            |
+| `MULTI_STREAM_MEMORY_REUSE` | Configures the multi-stream memory reuse policy. | `0`: Disable multi-stream memory reuse.<br>`1`: Enable multi-stream memory reuse. Existing `recordStream` marks are erased through `eraseStream`. This mode holds a weak reference to the tensor and does not extend the tensor's lifetime.<br>`2`: Enable multi-stream memory reuse. `recordStream` marks are skipped. This mode holds a strong reference to the tensor and may extend the tensor's lifetime.<br>`3`: Further optimizes memory reuse based on mode `1`, so that `recordStream` marks can be erased even if the tensor is released in advance. |
+| `NPU_ASD_ENABLE`   | Controls whether to enable the feature value detection function of TorchNPU | `0` or not set: Disable feature value detection.<br>`1`: Enable feature value detection. Only exception logs are printed without alarms.<br>`2`: Enable feature value detection and raise alarms.<br>`3`: Enable feature value detection and raise alarms, and the process data is also recorded in info-level logs on the device side. |
+| `ASCEND_LAUNCH_BLOCKING`   | Controls whether to enable the synchronous mode when operators are executed. | `0`: Execute in asynchronous mode.<br>`1`: Force operators to run in synchronous mode.                                                               |
+| `NPUS_PER_NODE`               | Configures the number of NPUs used on a compute node.                                                  | Integer value (such as `1` and `8`)                                                                            |
 
 ---
