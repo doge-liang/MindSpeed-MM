@@ -247,7 +247,8 @@ The evaluation datasets and metrics that the current evaluation framework suppor
 
 | Evaluation Dataset | Registered Name | Metrics | Description |
 | :--- | :--- | :--- | :--- |
-| VQA v2.0 validation set | `vqa2_val` | `overall`, `answer_type`, `question_type` | Calculates the overall accuracy according to the official VQA v2.0 scoring rules and summarizes it by answer type and question type, respectively. |
+| [VQA v2.0 validation set](https://visualqa.org/download.html) | `vqa2_val` | `overall`, `answer_type`, `question_type` | Calculates the overall accuracy according to the official VQA v2.0 scoring rules and summarizes it by answer type and question type, respectively. |
+| [CountBenchQA](https://opencompass.oss-cn-shanghai.aliyuncs.com/utils/VLMEval/CountBenchQA.tsv) | `countbenchqa` | `overall` | Uses the same answer substring scoring rule as VLMEvalKit. |
 
 To add a new evaluation dataset and metrics, follow the adaptation process described below.
 

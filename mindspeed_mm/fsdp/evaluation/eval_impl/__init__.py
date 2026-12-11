@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .impl_countbenchqa import CountBenchQAEvaluator
 from .impl_vqa2val import VQA2Evaluator
 
 
 eval_impl_dict = {
     "vqa2_val": VQA2Evaluator,
+    "countbenchqa": CountBenchQAEvaluator,
 }

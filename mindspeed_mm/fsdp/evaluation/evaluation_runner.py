@@ -42,9 +42,14 @@ class EvaluationRunner:
 
     def data_provider(self, args: EvaluationArguments):
         data_builder = eval_dataset_dict[args.evaluation.dataset_type]
+        dataset_kwargs = {"max_samples": args.evaluation.max_samples}
+        if args.evaluation.dataset_type == "countbenchqa":
+            dataset_kwargs["image_cache_dir"] = os.path.join(
+                args.evaluation.result_output_path, "countbenchqa_images"
+            )
         return data_builder(
             args.evaluation.dataset_path,
-            max_samples=args.evaluation.max_samples,
+            **dataset_kwargs,
         )
 
     def evaluate(self) -> None:

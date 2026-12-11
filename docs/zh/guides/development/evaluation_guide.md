@@ -247,7 +247,8 @@ evaluation_outputs/
 
 | 评测数据集 | 注册名称 | 评测指标 | 说明 |
 | :--- | :--- | :--- | :--- |
-| VQA v2.0 验证集 | `vqa2_val` | `overall`、`answer_type`、`question_type` | 按 VQA v2.0 官方计分规则统计整体准确率，并分别按答案类型和问题类型汇总。 |
+| [VQA v2.0 验证集](https://visualqa.org/download.html) | `vqa2_val` | `overall`、`answer_type`、`question_type` | 按 VQA v2.0 官方计分规则统计整体准确率，并分别按答案类型和问题类型汇总。 |
+| [CountBenchQA](https://opencompass.oss-cn-shanghai.aliyuncs.com/utils/VLMEval/CountBenchQA.tsv) | `countbenchqa` | `overall` | 计分规则与 VLMEvalKit 一致，采用答案子串匹配。 |
 
 如需新增评测数据集和评测指标方式，可按照下文适配流程进行添加。
 

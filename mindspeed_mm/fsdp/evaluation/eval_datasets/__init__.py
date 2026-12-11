@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .countbenchqa_dataset import CountBenchQADataset
 from .vqa2_dataset import VQA2ValDataset
 
 
 eval_dataset_dict = {
     "vqa2_val": VQA2ValDataset,
+    "countbenchqa": CountBenchQADataset,
 }
