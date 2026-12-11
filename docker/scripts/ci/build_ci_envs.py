@@ -27,7 +27,7 @@ CI_VERSIONS_FILE = os.path.join(SCRIPT_DIR, "ci_versions.json")
 
 REPO_URL = "https://gitcode.com/Ascend/MindSpeed-MM.git"
 FLA_REPO_URL = "https://github.com/flashserve/flash-linear-attention-npu.git"
-TRITON_ASCEND_INDEX = "https://triton-ascend.osinfra.cn/pypi/simple"
+TRITON_ASCEND_INDEX = "https://mirrors.huaweicloud.com/ascend/repos/pypi"
 
 DECORD_SRC = "/opt/decord_src"
 PRIVATE_CANN_ROOT = "/workspace/cann"
@@ -38,26 +38,16 @@ CANN_DOWNLOAD_BASE = (
     f"CANN/CANN%20{CANN_VERSION}"
 )
 
-MANAGED_CONFIG_KEYS = {"torch", "torch_npu", "python", "fla"}
+MANAGED_CONFIG_KEYS = {"torch", "torch_npu", "python", "triton_ascend", "fla"}
 SAFE_VALUE_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 # Packages installed explicitly by this script must not be reinstalled from a
 # branch's pyproject.toml, which could silently replace the pinned versions.
 EXCLUDED_DEPS = {
     "torch",
-    "torchvision",
-    "torchdata",
-    "torchaudio",
     "torch_npu",
     "torch-npu",
 }
-
-
-def run(cmd: str, check: bool = True, cwd: str | None = None,
-        env: dict | None = None) -> subprocess.CompletedProcess:
-    """Print and execute a shell command."""
-    print(f"[RUN] {cmd}")
-    return subprocess.run(cmd, shell=True, check=check, cwd=cwd, env=env)
 
 
 def run_args(args: list[str], check: bool = True, cwd: str | None = None,
@@ -93,28 +83,6 @@ def require_safe_string(value: object, label: str) -> str:
     return value
 
 
-def validate_fla_config(env_name: str, value: object) -> dict[str, str] | None:
-    """Return a validated FLA config, or None when the environment opts out."""
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise ValueError(f"{env_name}.fla must be an object")
-
-    expected_keys = {"version", "triton_ascend"}
-    if set(value) != expected_keys:
-        raise ValueError(
-            f"{env_name}.fla must contain exactly: "
-            f"{', '.join(sorted(expected_keys))}"
-        )
-
-    return {
-        "version": require_safe_string(value["version"], f"{env_name}.fla.version"),
-        "triton_ascend": require_safe_string(
-            value["triton_ascend"], f"{env_name}.fla.triton_ascend"
-        ),
-    }
-
-
 def validate_versions(versions: object) -> dict[str, dict]:
     """Validate the top-level CI configuration before making any changes."""
     if not isinstance(versions, dict) or not versions:
@@ -127,9 +95,10 @@ def validate_versions(versions: object) -> dict[str, dict]:
         if not isinstance(cfg, dict):
             raise ValueError(f"{env_name} configuration must be an object")
 
-        for key in ("torch", "torch_npu", "python"):
+        for key in ("torch", "torch_npu", "python", "triton_ascend"):
             require_safe_string(cfg.get(key), f"{env_name}.{key}")
-        validate_fla_config(env_name, cfg.get("fla"))
+        if "fla" in cfg:
+            require_safe_string(cfg["fla"], f"{env_name}.fla")
 
         for package, version in cfg.items():
             if package in MANAGED_CONFIG_KEYS:
@@ -223,24 +192,15 @@ def run_with_cann(env_name: str, set_env_path: str, args: list[str],
     )
 
 
-def install_fla(env_name: str, fla_config: dict[str, str],
+def install_fla(env_name: str, set_env_path: str, fla_version: str,
                 constraint_path: str) -> None:
-    """Install Triton-Ascend and build FLA using the Qwen3.5 README flow."""
-    fla_version = fla_config["version"]
-    triton_version = fla_config["triton_ascend"]
-    set_env_path = install_private_cann(env_name)
+    """Build and install the optional FLA wheel with the environment's CANN."""
     source_dir = f"/tmp/flash_linear_attention_npu_{env_name}"
 
     if os.path.lexists(source_dir):
         shutil.rmtree(source_dir)
 
     try:
-        run_with_cann(env_name, set_env_path, [
-            "python", "-m", "pip", "install", "--no-cache-dir",
-            "--constraint", constraint_path,
-            f"triton-ascend=={triton_version}",
-            f"--extra-index-url={TRITON_ASCEND_INDEX}",
-        ])
         run_args([
             "git", "clone", "--depth", "1", "--branch", f"v{fla_version}",
             FLA_REPO_URL, source_dir,
@@ -274,8 +234,7 @@ def install_fla(env_name: str, fla_config: dict[str, str],
         ], cwd=source_dir)
 
         verification = (
-            "import importlib.metadata as m; import fla_npu, triton; "
-            f"assert m.version('triton-ascend') == '{triton_version}'; "
+            "import importlib.metadata as m; import fla_npu; "
             "installed = m.version('flash-linear-attention-npu').split('+')[0]; "
             f"assert installed == '{fla_version}', installed; "
             "print('FLA verification passed')"
@@ -317,6 +276,7 @@ def main() -> None:
                 constraints.write(
                     f"torch=={cfg['torch']}\n"
                     f"torch-npu=={cfg['torch_npu']}\n"
+                    f"triton-ascend=={cfg['triton_ascend']}\n"
                 )
             print(f"[INFO] Creating fresh environment with Python {python_ver} ...")
             run_args([
@@ -341,46 +301,46 @@ def main() -> None:
                 pyproject_path = os.path.join(source_dir, "pyproject.toml")
                 with open(pyproject_path, "rb") as pyproject_file:
                     data = tomllib.load(pyproject_file)
-                dependencies = data.get("project", {}).get("dependencies", [])
+                project = data.get("project", {})
+                dependencies = project.get("dependencies", [])
                 if not dependencies:
                     print(
                         "[WARN] No [project].dependencies found in "
                         f"pyproject.toml for branch {branch}"
                     )
 
-                dependencies = filter_out_excluded(dependencies)
-                if dependencies:
-                    run_args([
-                        "conda", "run", "--no-capture-output", "-n", env_name,
-                        "pip", "install", "--no-cache-dir",
-                        "--constraint", constraint_path, *dependencies,
-                    ])
-
-                extra_packages = {
-                    package: version
+                test_dependencies = project.get("optional-dependencies", {}).get("test", [])
+                dependencies = filter_out_excluded([*dependencies, *test_dependencies])
+                extra_packages = [
+                    f"{package}=={version}"
                     for package, version in cfg.items()
                     if package not in MANAGED_CONFIG_KEYS
-                }
-                for package, version in extra_packages.items():
-                    run_args([
-                        "conda", "run", "--no-capture-output", "-n", env_name,
-                        "pip", "install", "--no-cache-dir",
-                        "--constraint", constraint_path, f"{package}=={version}",
-                    ])
-
-                fla_config = validate_fla_config(env_name, cfg.get("fla"))
-                if fla_config:
-                    install_fla(env_name, fla_config, constraint_path)
+                ]
+                set_env_path = install_private_cann(env_name)
+                # Resolve Triton's pins and branch dependencies together. Ignore
+                # CANN's PYTHONPATH so pip only sees this Conda environment.
+                run_with_cann(env_name, set_env_path, [
+                    "python", "-E", "-m", "pip", "install", "--no-cache-dir",
+                    "--constraint", constraint_path,
+                    f"--extra-index-url={TRITON_ASCEND_INDEX}",
+                    f"triton-ascend=={cfg['triton_ascend']}",
+                    *dependencies, *extra_packages,
+                ])
+                if "fla" in cfg:
+                    install_fla(env_name, set_env_path, cfg["fla"], constraint_path)
 
                 managed_versions = (
                     "import importlib.metadata as m; "
                     f"assert m.version('torch') == '{cfg['torch']}'; "
                     f"assert m.version('torch-npu') == '{cfg['torch_npu']}'; "
-                    "print('managed package versions verified')"
+                    f"assert m.version('triton-ascend') == '{cfg['triton_ascend']}'; "
+                    "import triton.backends.ascend as ascend; "
+                    "print('Triton Ascend backend version:', ascend.__version__)"
                 )
+                run_with_cann(env_name, set_env_path, ["python", "-c", managed_versions])
                 run_args([
                     "conda", "run", "--no-capture-output", "-n", env_name,
-                    "python", "-c", managed_versions,
+                    "python", "-E", "-m", "pip", "check",
                 ])
             finally:
                 shutil.rmtree(source_dir, ignore_errors=True)

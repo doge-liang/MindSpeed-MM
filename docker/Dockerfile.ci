@@ -6,9 +6,8 @@
 #   - CPU: aarch64
 #   - OS:  openEuler
 #
-# This image is built directly from the CANN base image. Build tools, downloaded
-# CANN installers, FLA sources, and compiler caches stay in ci-builder; the
-# final stage contains only CI runtime content.
+# The builder retains CANN installers, FLA sources, and compiler caches.
+# The final image retains the host compiler required for JIT compilation.
 # ============================================
 
 ARG BASE_IMAGE=swr.cn-south-1.myhuaweicloud.com/ascendhub/cann:9.2.0-910b-openeuler24.03-py3.12
@@ -66,8 +65,8 @@ RUN test "${DECORD_BUILD}" = "true" && \
     rm -rf /tmp/decord_deps /tmp/install_decord.sh \
         /root/ffmpeg_sources /root/ffmpeg_build /root/bin
 
-# Build every configured Conda environment. Environments with a structured
-# "fla" entry also receive a private CANN installation and an FLA wheel.
+# Build a Conda environment and private CANN installation per branch.
+# Only environments with a "fla" entry build the FLA wheel.
 COPY scripts/ci/ /tmp/ci_scripts/
 RUN python /tmp/ci_scripts/build_ci_envs.py && \
     rm -rf /tmp/ci_scripts /root/.cache/pip /opt/conda/pkgs/*
@@ -97,7 +96,9 @@ COPY configure_repo.sh /tmp/configure_repo.sh
 RUN chmod +x /tmp/configure_repo.sh && \
     bash /tmp/configure_repo.sh && \
     rm -f /tmp/configure_repo.sh && \
-    bash /tmp/install_dependencies.sh runtime
+    bash /tmp/install_dependencies.sh runtime && \
+    yum install -y gcc gcc-c++ make && \
+    yum clean all
 
 COPY --from=ci-builder /opt/conda/ /opt/conda/
 COPY --from=ci-builder /workspace/cann/ /workspace/cann/
@@ -109,7 +110,11 @@ COPY --from=ci-builder /decord_artifacts/lib/ /usr/local/lib/
 
 RUN echo '/usr/local/lib' > /etc/ld.so.conf.d/mindspeed-ci-libs.conf && \
     ldconfig && \
-    test -f /workspace/cann/ci_master/cann/set_env.sh && \
+    for env in ci_26.2.0 ci_26.3.0 ci_master; do \
+        test -x "/opt/conda/envs/$env/bin/python" && \
+        test -f "/workspace/cann/$env/cann/set_env.sh" && \
+        "/opt/conda/envs/$env/bin/python" -c 'import decord' || exit 1; \
+    done && \
     /opt/conda/bin/conda clean -afy && \
     rm -rf /root/.cache/pip /opt/conda/pkgs/* /tmp/*
 
