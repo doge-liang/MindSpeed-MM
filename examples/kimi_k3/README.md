@@ -97,60 +97,7 @@ pip install -e . --no-build-isolation --no-deps
 
 ### 4. 安装fla-npu以适配AscendC
 
-Kimi-K3 的 KDA 短卷积算子（`causal_conv1d_implementation: ascendc`）以及 KDA 算子（`kimi_delta_attention: ascendc`）基于 fla-npu 的 AscendC 融合算子实现，需要安装 fla-npu。本文固定的 fla-npu commit 支持Atlas A2训练系列产品、Atlas A3训练系列产品、Ascend 950PR&950DT系列产品；构建 wheel 时须按目标芯片选择 SoC：Atlas A2训练系列产品使用 `ascend910b`，Atlas A3训练系列产品使用 `ascend910_93`，Ascend 950PR&950DT系列产品使用 `ascend950`。
-
-拉取flash-linear-attention-npu代码仓，并进入代码仓根目录
-
-```bash
-git clone https://github.com/flashserve/flash-linear-attention-npu.git
-cd flash-linear-attention-npu
-
-# Ascend 950PR&950DT系列产品使用 commit id：90176b44321e，Atlas A3训练系列产品和Atlas A2训练系列产品使用 commit id：e22e0bf
-git checkout ｛相应commit id｝
-```
-
-安装步骤：可参考fla-npu仓README：[flash-linear-attention-npu](https://github.com/flashserve/flash-linear-attention-npu/blob/3167fe36bd1d5b2bc1dc34b3594483383443a507/README.md)
-
-> **说明：** 请确保构建环境已安装 `gawk` 和 `cmake>=3.16`，否则后续环境检查或编译会失败。可参考以下命令安装：
-
-```shell
-# Ubuntu / Debian
-apt-get update
-apt-get install -y gawk
-# openEuler / CentOS / RHEL
-yum install -y gawk
-
-# 避免旧版系统软件源安装到低于 3.16 的 cmake
-python -m pip install "cmake>=3.16"
-cmake --version
-```
-
-推荐使用以下安装命令
-
-```shell
-# source 实际的cann路径
-source /usr/local/Ascend/cann/set_env.sh
-
-python -m pip install -r requirements.txt
-python scripts/check_npu_env.py
-
-# 按训练设备选择目标 SoC：Atlas A2训练系列产品=ascend910b，Atlas A3训练系列产品=ascend910_93，Ascend 950PR&950DT系列产品=ascend950。
-# 以下命令以Atlas A3训练系列产品为例；Atlas A2训练系列产品/Ascend 950PR&950DT系列产品请分别替换为 ascend910b/ascend950。
-FLA_NPU_SOC=ascend910_93 python scripts/build_wheel.py
-
-# build_wheel.py 会输出本次构建 wheel 的准确路径和对应安装命令，复制执行该命令。
-# 必须使用输出中的准确文件名，避免通配符选中 dist/ 中的旧 wheel。
-```
-
-检验fla_npu是否安装成功
-
-```bash
-# import fla_npu 成功表示 wheel 内嵌 OPP 和 op_api 可正常加载；显示 True 表示 Kimi-K3 所需接口齐全。
-python -c "import fla_npu; from fla_npu.ops import ascendc; names = ('chunk_fwd_o', 'chunk_kda_fwd', 'chunk_kda_bwd'); missing = [name for name in names if not hasattr(ascendc, name)]; assert not missing, f'missing fla-npu Kimi-K3 AscendC APIs: {missing}'; print('Kimi-K3 AscendC API check passed.')"
-
-# 显示Packaged wheel API check passed.
-python scripts/check_packaged_wheel_api.py
-```
+Kimi-K3 的 KDA 短卷积算子（`causal_conv1d_implementation: ascendc`）以及 KDA 算子（`kimi_delta_attention: ascendc`）基于 fla-npu 的 AscendC 融合算子实现，需要安装 fla-npu。下载链接：`https://github.com/flashserve/flash-linear-attention-npu/releases`，下载`26.10.0.post1 release`版本并安装。
 
 ### 5. 安装ops-nn以适配AscendC版本SituGLU
 

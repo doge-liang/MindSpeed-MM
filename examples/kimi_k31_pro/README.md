@@ -101,53 +101,7 @@ KDA 短卷积在 `causal_conv1d_implementation: triton` 时还需安装 MindSpee
 
 ### 4. 安装fla-npu以适配AscendC
 
-Kimi-K3.1-Pro 的 KDA 短卷积算子（`causal_conv1d_implementation: ascendc`）以及 KDA 算子（`kda_implementation: ascendc`）基于 fla-npu 的 AscendC 融合算子实现，需要安装 fla-npu。构建 wheel 时须按目标芯片选择 SoC：Atlas A2训练系列产品使用 `ascend910b`，Atlas A3训练系列产品使用 `ascend910_93`，Ascend 950PR&950DT系列产品使用 `ascend950`。
-
-拉取flash-linear-attention-npu代码仓，并进入代码仓根目录：
-
-```bash
-git clone https://github.com/flashserve/flash-linear-attention-npu.git
-cd flash-linear-attention-npu
-
-# Ascend 950PR&950DT系列产品使用 commit id：90176b44321e，Atlas A3训练系列产品和Atlas A2训练系列产品使用 commit id：e22e0bf
-export FLA_NPU_COMMIT=e22e0bf  # Atlas A3训练系列产品/Atlas A2训练系列产品；Ascend 950PR&950DT系列产品改为 90176b44321e
-git checkout ${FLA_NPU_COMMIT}
-git rev-parse HEAD
-```
-
-请确保构建环境已安装 `gawk` 和 `cmake>=3.16`，否则环境检查或编译可能失败：
-
-```shell
-# Ubuntu / Debian
-apt-get update
-apt-get install -y gawk
-# openEuler / CentOS / RHEL
-yum install -y gawk
-
-python -m pip install "cmake>=3.16"
-cmake --version
-```
-
-推荐使用以下安装命令：
-
-```shell
-# source 实际的CANN路径
-source /usr/local/Ascend/cann/set_env.sh
-
-python -m pip install -r requirements.txt
-python scripts/check_npu_env.py
-
-# 按训练设备选择目标SoC，以下命令以Ascend 950PR&950DT系列产品为例
-FLA_NPU_SOC=ascend950 python scripts/build_wheel.py
-```
-
-`build_wheel.py` 会输出本次构建 wheel 的准确路径和安装命令，请按输出安装，避免使用通配符选中 `dist/` 中的旧 wheel。
-
-检验fla_npu是否安装成功：
-
-```bash
-python -c "import fla_npu; from fla_npu.ops import ascendc; names = ('chunk_fwd_o', 'chunk_kda_fwd', 'chunk_kda_bwd'); missing = [name for name in names if not hasattr(ascendc, name)]; assert not missing, f'missing fla-npu APIs: {missing}'; print('fla-npu API check passed.')"
-```
+Kimi-K3.1-Pro 的 KDA 短卷积算子（`causal_conv1d_implementation: ascendc`）以及 KDA 算子（`kda_implementation: ascendc`）基于 fla-npu 的 AscendC 融合算子实现，需要安装 fla-npu，下载链接：`https://github.com/flashserve/flash-linear-attention-npu/releases`，下载`26.10.0.post1 release`版本并安装。
 
 ### 5. 安装ops-transformer以适配AscendC版本DSA
 
