@@ -23,6 +23,7 @@
   - [Configuring Parameters](#2-configuring-parameters)
   - [Starting Fine-Tuning](#3-starting-fine-tuning)
   - [LoRA Fine-Tuning](#4-lora-fine-tuning)
+  - [Low-Precision Training (mxfp8)](#5-low-precision-training-mxfp8)
 - [Environment Variable Declaration](#environment-variable-declaration)
 - [Notes](#notes)
 
@@ -428,6 +429,20 @@ For more detailed LoRA configuration and parameter descriptions, see [LoRA Fine-
 [Recommendations for Adjusting the Parallel Strategy]
 
 After LoRA is enabled, all base model parameters are frozen and only the LoRA adapter parameters participate in training. The number of trainable parameters drops significantly compared with full-parameter fine-tuning, and the device memory usage of gradients and optimizer states decreases accordingly. Therefore, it is recommended to re-evaluate the parallel partitioning strategy in the `parallel` module based on the actual size of the trainable parameters, instead of reusing the full-parameter fine-tuning configuration. For example, `fully_shard_parallel_size` in the YAML configuration file does not need to remain `auto` (that is, partitioning parameters across all devices); you can explicitly specify a smaller sharding degree based on device memory conditions to reduce the communication overhead introduced by parameter sharding. For MoE models, `EP` can be set to a very low value or even disabled during LoRA fine-tuning depending on the actual situation.
+
+<a id="jump4.5"></a>
+
+### 5. Low-Precision Training (mxfp8)
+
+This directory provides an mxfp8 low-precision training example. The script is `examples/qwen3_5/finetune_qwen3_5_27B_A5_mxfp8.sh`, and the corresponding configuration file is `examples/qwen3_5/qwen3_5_27B_config_A5_mxfp8.yaml`.
+
+mxfp8 depends on FSDPTurbo and torchao/torchao-ascend. Before use, complete the installation described in the "Prerequisites" section of the [low-precision training guide](../../docs/en/features/optimization/quantization.md); otherwise training exits with a quantization converter failure.
+
+Run the following command from the repository root (MindSpeed-MM):
+
+```shell
+bash examples/qwen3_5/finetune_qwen3_5_27B_A5_mxfp8.sh
+```
 
 <a id="jump10"></a>
 

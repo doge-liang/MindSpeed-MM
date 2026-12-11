@@ -17,18 +17,15 @@ FSDP2
 # 1. 安装 FSDPTurbo（MindSpeed-MM 的量化 converter 由其注册）
 git clone https://gitcode.com/Ascend/FSDPTurbo.git
 cd FSDPTurbo
-pip install -e .
+pip install -e . --no-deps
 cd ..
 
 # 2. 安装 torchao 与 torchao-ascend（低精度量化 kernel 实现）
-pip install torchao==0.18.0
-git clone --depth 1 -b TorchAO-Ascend-CI-1114 https://gitcode.com/Ascend/torchao-ascend.git
-cd torchao-ascend
-pip install -e . --no-build-isolation --no-deps
-cd ..
+pip3 install torchao==0.18.0
+pip3 install --no-deps https://ascend.devcloud.huaweicloud.com/pypi/nightly/torchao-ascend/torchao_ascend-0.18.0.dev20261129160855-py3-none-any.whl
 ```
 
-> 说明：FSDPTurbo 负责 converter 注册与量化接口，`torchao-ascend` 提供 `torchao_npu` 量化 kernel，两者均需安装。`torchao-ascend` 的 pyproject 声明 `torch>=2.11.0`，若当前环境为 torch 2.10，请保留 `--no-deps` 以避免升级 torch，全新环境建议使用与 torch/torch-npu 2.11 配套的版本。
+> 说明：FSDPTurbo 负责 converter 注册与量化接口，`torchao-ascend`（Python 包 `torchao_ascend`，旧包名为 `torchao_npu`）提供量化 kernel，两者均需安装。若此前按旧版文档源码安装过 `torchao_npu`，请先 `pip uninstall torchao_npu` 再安装，避免两套 kernel 共存。该 wheel 声明 `torch==2.11.0`、`torch-npu==2.11.0.*`，若当前环境为 torch 2.10，请保留 `--no-deps` 以避免升级 torch，全新环境建议使用与 torch/torch-npu 2.11 配套的版本。FSDPTurbo 安装同样保留 `--no-deps`，避免其依赖的 transformers 版本覆盖 MindSpeed-MM 所需版本。
 
 ## 使用方法
 
