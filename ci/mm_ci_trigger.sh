@@ -10,21 +10,25 @@ branch="$3"
 type="$4"
 # 进入工作目录
 echo "init env"
-source /usr/local/Ascend/driver/bin/setenv.bash
-# The master CI environment owns a private CANN installation because building FLA produces CANN-side artifacts.
+DRIVER_SET_ENV="/usr/local/Ascend/driver/bin/setenv.bash"
+if [[ -r "$DRIVER_SET_ENV" ]]; then
+    source "$DRIVER_SET_ENV"
+fi
+
+# ST launchers source the standard toolkit path again in their own shells.
 CANN_SET_ENV="/usr/local/Ascend/ascend-toolkit/set_env.sh"
-CANN_SET_ENV_BACKUP="/usr/local/Ascend/ascend-toolkit/set_env.sh.base"
+CANN_SET_ENV_BACKUP="${CANN_SET_ENV}.base"
 PRIVATE_CANN_SET_ENV="/workspace/cann/ci_${branch}/cann/set_env.sh"
-if [ ! -f "$PRIVATE_CANN_SET_ENV" ]; then
-    echo "[ERROR] Private CANN environment script not found: $PRIVATE_CANN_SET_ENV"
+if [[ ! -r "$PRIVATE_CANN_SET_ENV" ]]; then
+    echo "[ERROR] Private CANN environment script not found or unreadable: $PRIVATE_CANN_SET_ENV" >&2
     exit 1
 fi
-if [ ! -e "$CANN_SET_ENV_BACKUP" ] && [ ! -L "$CANN_SET_ENV_BACKUP" ]; then
+if [[ -f "$CANN_SET_ENV" && ! -e "$CANN_SET_ENV_BACKUP" && ! -L "$CANN_SET_ENV_BACKUP" ]]; then
     mv "$CANN_SET_ENV" "$CANN_SET_ENV_BACKUP"
 fi
 ln -sfn "$PRIVATE_CANN_SET_ENV" "$CANN_SET_ENV"
-echo "[CI] CANN set_env: $(readlink -f "$CANN_SET_ENV")"
-source "$CANN_SET_ENV"
+echo "[CI] CANN set_env: $PRIVATE_CANN_SET_ENV"
+source "$PRIVATE_CANN_SET_ENV"
 
 # 显式加载 conda 初始化钩子（非交互式 shell 不会自动 source ~/.bashrc）
 source /opt/conda/etc/profile.d/conda.sh
@@ -110,7 +114,9 @@ echo "[CI] Cloning MindSpeed by commit (${MINDSPEED_COMMIT}) ..."
 git clone https://gitcode.com/Ascend/MindSpeed.git -b "${MINDSPEED_BRANCH}" "${TARGET_PATH_COMMIT}"
 cd "${TARGET_PATH_COMMIT}"
 git checkout "${MINDSPEED_COMMIT}"
-pip install -r requirements.txt
+# The legacy MindSpeed pin conflicts with the CI image's Triton-Ascend wheel.
+python -E -m pip install -r <(sed -E '/^[[:space:]]*numpy<=1\.26\.0[[:space:]]*$/d' requirements.txt) \
+    'numpy==1.26.4'
 cd "${WORKSPACE}"
 echo "[CI] MindSpeed-${MINDSPEED_COMMIT} commit: $(cd "${TARGET_PATH_COMMIT}" && git rev-parse HEAD)"
 
@@ -148,8 +154,8 @@ cd "${WORKSPACE}"
 
 echo "init mindspeed-mm"
 cd "${WORKSPACE}/CODE/"
-pip install -e .
-pip install -e .[test]
+# PyArrow 26 wheels require NumPy 2, while Triton-Ascend 3.6.0 requires 1.26.4.
+python -E -m pip install -e '.[test]' 'numpy==1.26.4' 'pyarrow<26'
 
 echo "start test"
 cd "${WORKSPACE}/CODE/ci"
@@ -161,10 +167,9 @@ python access_control_test.py --type="${type}"
 
 # ============================================================
 # Step D: 清理资源
-#   - 直接删除 /workspace 下的所有代码（Megatron-LM、两个 MindSpeed 代码）
+#   - 清理本次任务创建的依赖副本，保留镜像内预下载的代码。
 # ============================================================
 echo "[CI] Cleaning up /workspace ..."
-rm -rf /workspace/Megatron-LM*
-rm -rf /workspace/MindSpeed-*
+rm -rf "$TARGET_PATH_BRANCH" "$TARGET_PATH_COMMIT"
 rm -rf "${WORKSPACE}/Megatron-LM"
 echo "[CI] Cleanup done."
