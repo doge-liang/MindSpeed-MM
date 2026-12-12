@@ -79,6 +79,83 @@ class TextEncoder(nn.Module):
     def get_model(self):
         return self.text_encoders
 
+    _pin_fallback_warned = False
+
+    @classmethod
+    def _alloc_cpu_like(cls, src):
+        """锁页 CPU 副本; 锁页内存(memlock/host)不足时退回 pageable 物化副本。
+        退回后拷贝路径经 is_pinned() 自适应降级为同步拷贝, 功能不变仅带宽降低。"""
+        try:
+            return torch.empty_like(src, device="cpu", pin_memory=True)
+        except (RuntimeError, OSError):
+            if not cls._pin_fallback_warned:
+                cls._pin_fallback_warned = True
+                print("[TextEncoder] pin_memory 分配失败(锁页内存不足), offload 缓冲退回 pageable; "
+                      "可调大 memlock(ulimit -l)恢复锁页性能")
+            return torch.empty_like(src, device="cpu")
+
+    def _get_pinned_buf(self, encoder):
+        """Lazy-build a persistent pinned CPU copy of the (frozen) encoder weights.
+        缓冲挂在 encoder 对象自身上(随对象 GC 自动释放, 避免 id() 键碰撞);
+        首次建立时用当前权重初始化, 杜绝首周期读到未初始化内存;
+        锁页内存不足时逐张量退回 pageable(物化副本)。"""
+        buf = getattr(encoder, "_ms_mm_pinned_weight_buf", None)
+        if buf is not None:
+            return buf
+        buf = {}
+        tensors = list(encoder.named_parameters()) + list(encoder.named_buffers())
+        src_on_npu = False
+        with torch.no_grad():
+            for name, p in tensors:
+                src = p.detach()
+                pinned = self._alloc_cpu_like(src)
+                if src.device.type == "npu":
+                    src_on_npu = True
+                    pinned.copy_(src, non_blocking=True)     # D2H 直通进锁页
+                else:
+                    # 权重还在 CPU(from_pretrained 之后的首周期):同步直拷(物化)
+                    pinned.copy_(src)
+                buf[name] = pinned
+        if src_on_npu:
+            torch_npu.npu.synchronize(torch_npu.npu.current_device())
+        # 挂到 encoder 对象上:生命周期与编码器一致,无 id() 碰撞问题
+        encoder._ms_mm_pinned_weight_buf = buf
+        return buf
+
+    def _offload_encoder_to_pinned(self, encoder):
+        """Offload: NPU weights -> persistent pinned buffer (direct DMA), then free NPU refs.
+        仅适用于冻结编码器(权重在训练中不变)。"""
+        buf = self._get_pinned_buf(encoder)   # 首次调用会用当前权重完成初始化
+        tensors = list(encoder.named_parameters()) + list(encoder.named_buffers())
+        with torch.no_grad():
+            for name, p in tensors:
+                if name not in buf:
+                    pinned = self._alloc_cpu_like(p.detach())   # 锁页失败自动退回 pageable
+                    pinned.copy_(p.detach(), non_blocking=True)
+                    buf[name] = pinned
+                else:
+                    buf[name].copy_(p.detach(), non_blocking=buf[name].is_pinned())
+        torch_npu.npu.synchronize(torch_npu.npu.current_device())
+        for name, p in tensors:
+            if name in buf:
+                p.data = buf[name]        # 丢弃 NPU 引用, 显存可被 empty_cache 归还
+            else:
+                p.data = p.data.cpu()
+
+    def _restore_encoder_from_pinned(self, encoder, device):
+        """Restore: rebuild NPU tensors from the pinned buffer (non-blocking H2D)."""
+        buf = self._get_pinned_buf(encoder)   # 首次调用会用当前(CPU)权重初始化
+        tensors = list(encoder.named_parameters()) + list(encoder.named_buffers())
+        with torch.no_grad():
+            for name, p in tensors:
+                if name in buf:
+                    src = buf[name]
+                    # 源是 pinned → non_blocking 安全; 统一走该路径
+                    p.data = src.to(device, non_blocking=src.is_pinned())
+                else:
+                    p.data = p.data.to(device)
+        torch_npu.npu.synchronize(torch_npu.npu.current_device())
+
     def encode(self, input_ids, mask, offload_cpu=False, **kwargs):
         """
         Encode input sequences with encoder-wise offload in different scenarios.
@@ -130,7 +207,7 @@ class TextEncoder(nn.Module):
         for encoder_idx, encoder in enumerate(encoders):
             # Move encoder to device once before processing all steps
             if offload_cpu:
-                encoder.to(torch_npu.npu.current_device())
+                self._restore_encoder_from_pinned(encoder, torch_npu.npu.current_device())
 
             # Process all steps for current encoder
             for step in range(num_steps):
@@ -143,7 +220,7 @@ class TextEncoder(nn.Module):
 
             # Offload encoder after processing all steps
             if offload_cpu:
-                encoder.to(torch.device('cpu'))
+                self._offload_encoder_to_pinned(encoder)
                 torch_npu.npu.empty_cache()
 
         return outputs, result_masks
