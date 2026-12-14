@@ -200,10 +200,13 @@ class HFWeightFileStream:
     """
 
     filepath: str
+    skip_keys: Optional[Set[str]] = None
 
     def __iter__(self) -> Generator[Tuple[str, torch.Tensor], None, None]:
         with safe_open(self.filepath, framework="pt", device="cpu") as f:
             for key in f.keys():
+                if self.skip_keys is not None and key in self.skip_keys:
+                    continue
                 yield key, f.get_tensor(key)
 
 
@@ -220,7 +223,10 @@ DIFFUSERS_WEIGHTS_NAME = "diffusion_pytorch_model.safetensors"
 DIFFUSERS_WEIGHTS_INDEX_NAME = "diffusion_pytorch_model.safetensors.index.json"
 
 
-def locate_hf_weight_files(weights_path: str) -> List[HFWeightFileStream]:
+def locate_hf_weight_files(
+    weights_path: str,
+    skip_keys: Optional[Set[str]] = None,
+) -> List[HFWeightFileStream]:
     """Resolve the safetensors files under *weights_path* into stream readers.
 
     Supports both HF and diffusers layouts:
@@ -229,7 +235,7 @@ def locate_hf_weight_files(weights_path: str) -> List[HFWeightFileStream]:
       - direct path to a .safetensors file
     """
     if os.path.isfile(weights_path) and weights_path.endswith(".safetensors"):
-        return [HFWeightFileStream(weights_path)]
+        return [HFWeightFileStream(weights_path, skip_keys=skip_keys)]
 
     for weights_name, index_name in (
         (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME),
@@ -237,7 +243,7 @@ def locate_hf_weight_files(weights_path: str) -> List[HFWeightFileStream]:
     ):
         single = os.path.join(weights_path, weights_name)
         if os.path.isfile(single):
-            return [HFWeightFileStream(single)]
+            return [HFWeightFileStream(single, skip_keys=skip_keys)]
 
         index = os.path.join(weights_path, index_name)
         if os.path.isfile(index):
@@ -250,7 +256,7 @@ def locate_hf_weight_files(weights_path: str) -> List[HFWeightFileStream]:
                     raise FileNotFoundError(
                         f"Shard '{name}' referenced by {index} is missing: {path}"
                     )
-                streams.append(HFWeightFileStream(path))
+                streams.append(HFWeightFileStream(path, skip_keys=skip_keys))
             return streams
 
     raise ValueError(f"No HF safetensors or diffusers weights found under {weights_path}.")
@@ -533,6 +539,14 @@ def _load_hf_weights_local(model, hf_dir, enable_lora, load_strict, weight_trans
     post_process_after_load(missing_param_keys=param_names, load_strict=load_strict)
 
 
+def load_ngram_weights_if_needed(model, hf_dir, weight_transform, param_names) -> Set[str]:
+    """Load the n-gram table when supported and return its consumed HF keys."""
+    load_ngram = getattr(weight_transform, "load_ngram_weights", None)
+    if load_ngram is None:
+        return set()
+    return load_ngram(model, hf_dir, param_names)
+
+
 def _log_unexpected_keys(unexpected_keys: Set[str]) -> None:
     if not unexpected_keys:
         return
@@ -612,9 +626,10 @@ def load_hf_weights(
     buffer_names = {name for name, _ in model.named_buffers()}
     lora_base_map = _lora_base_key_map(param_names) if enable_lora else {}
     unexpected_keys: Set[str] = set()
+    consumed_source_keys = load_ngram_weights_if_needed(model, hf_dir, weight_transform, param_names)
 
     for shard_stream in tqdm(
-        locate_hf_weight_files(hf_dir),
+        locate_hf_weight_files(hf_dir, skip_keys=consumed_source_keys),
         desc="Loading checkpoint shards",
         disable=envs.get("LOCAL_RANK", -1) > 0,
     ):

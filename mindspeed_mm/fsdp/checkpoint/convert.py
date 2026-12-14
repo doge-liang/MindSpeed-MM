@@ -22,6 +22,7 @@ import torch
 from transformers import AutoConfig
 
 from mindspeed_mm.fsdp.checkpoint.hf_utils import read_hf_tensor_shape, read_tensor
+from mindspeed_mm.fsdp.checkpoint.ngram_utils import load_local_ngram_weights, qwen_ngram_load_specs
 from mindspeed_mm.fsdp.utils.constants import (
     DCP_DOWN_PROJ_SUFFIX,
     DCP_GATE_UP_PROJ_SUFFIX,
@@ -470,6 +471,32 @@ class KimiK31WeightTransformPipeline(WeightTransformPipeline):
         return self._source_shapes[key]
 
 
+class Qwen4ExpWeightTransformPipeline(WeightTransformPipeline):
+    """Stream Qwen4 PLE n-gram shards directly into the local VP shard."""
+
+    def __init__(
+        self,
+        hf_dir: str,
+        mtp_num_layers: Optional[int] = None,
+        trust_remote_code: bool = False,
+    ) -> None:
+        super().__init__()
+        self.streaming_load_specs = qwen_ngram_load_specs(hf_dir)
+
+    def load_ngram_weights(self, model, hf_dir, param_names):
+        return load_local_ngram_weights(model, hf_dir, self.streaming_load_specs, param_names)
+
+    def hf_to_dcp(
+        self, key: str, tensor: torch.Tensor
+    ) -> Optional[Tuple[str, torch.Tensor]]:
+        return key, tensor
+
+    def dcp_to_hf(
+        self, key: str, tensor: torch.Tensor
+    ) -> Dict[str, torch.Tensor]:
+        return {key: tensor}
+
+
 class Qwen35WeightTransformPipeline(WeightTransformPipeline):
     """Weight transform pipeline for Qwen3.5.
     """
@@ -860,6 +887,7 @@ class MagiHumanWeightTransformPipeline(WeightTransformPipeline):
 
 WEIGHT_TRANSFORM_PIPELINES = {
     "kimi_k31_pro": KimiK31WeightTransformPipeline,
+    "qwen4_exp": Qwen4ExpWeightTransformPipeline,
     "qwen3_5_moe": Qwen35WeightTransformPipeline,
     "wan2_2": Wan22DiffusersTransformPipeline,
     "glm5_next": Glm53FlashWeightTransformPipeline,

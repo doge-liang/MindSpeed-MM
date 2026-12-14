@@ -36,6 +36,7 @@ from mindspeed_mm.fsdp.checkpoint.hf_utils import (
     _lora_base_key_map,
     _log_unexpected_keys,
     locate_hf_weight_files,
+    load_ngram_weights_if_needed,
     post_process_after_load,
     write_full_tensor,
 )
@@ -264,6 +265,8 @@ def rank0_load_and_broadcast_hf_weights(
     buffer_names = {name for name, _ in model.named_buffers()}
     lora_base_map = _lora_base_key_map(param_names) if enable_lora else {}
     unexpected_keys: Set[str] = set()
+    # Host vocab tables stay off device: each rank reads only its own row window.
+    consumed_source_keys = load_ngram_weights_if_needed(model, hf_dir, weight_transform, param_names)
 
     if rank0:
         shard_paths = [s.filepath for s in locate_hf_weight_files(hf_dir)]
@@ -290,6 +293,8 @@ def rank0_load_and_broadcast_hf_weights(
             shard_state: Dict[str, torch.Tensor] = {}
             with safe_open(shard_paths[shard_id], framework="pt", device="cpu") as f:
                 for key in f.keys():
+                    if key in consumed_source_keys:
+                        continue
                     shard_state[key] = f.get_tensor(key)
             resolved_state: Dict[str, torch.Tensor] = {}
             for key, value in shard_state.items():

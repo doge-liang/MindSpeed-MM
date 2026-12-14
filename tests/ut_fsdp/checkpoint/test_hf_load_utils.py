@@ -297,6 +297,82 @@ class TestRetieEmbeddings:
 # load_hf_weights end-to-end (single-rank, plain Module, no FSDP/DTensor)
 # ===========================================================================
 class TestLoadHfWeightsE2E:
+    def _make_qwen4_ple_window(self):
+        root = nn.Module()
+        key = "model.language_model.layers.0.ple.ple_embedding.ngram_embedding"
+        parent = root
+        for name in key.split("."):
+            child = nn.Module()
+            parent.add_module(name, child)
+            parent = child
+        # A rank owning rows [2, 5) spans both source tensors.
+        parent.num_embeddings = 6
+        parent._vp_vocab_start_index = 2
+        parent.weight = nn.Parameter(torch.zeros(3, 2))
+        return root, key
+
+    def _load_qwen4_ple_window(self, tmp_path, split_weights):
+        from mindspeed_mm.fsdp.checkpoint.convert import WEIGHT_TRANSFORM_PIPELINES
+        from mindspeed_mm.fsdp.checkpoint.hf_utils import load_hf_weights
+
+        root, key = self._make_qwen4_ple_window()
+        full = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+        config = {"ple_layer_ids": [1]}
+        if split_weights:
+            config["split_ngram_parts"] = 2
+            _make_sharded_safetensors(tmp_path, {
+                "left.safetensors": {f"{key}.shard_0.weight": full[:3]},
+                "right.safetensors": {f"{key}.shard_1.weight": full[3:]},
+            })
+        else:
+            _make_single_safetensors(tmp_path, {f"{key}.weight": full})
+        (tmp_path / "config.json").write_text(json.dumps({"text_config": config}))
+        transform = WEIGHT_TRANSFORM_PIPELINES["qwen4_exp"](hf_dir=str(tmp_path))
+        load_hf_weights(root, str(tmp_path), weight_transform=transform, load_strict=True)
+        torch.testing.assert_close(root.get_submodule(key).weight, full[2:5], rtol=0, atol=0)
+        return root, key
+
+    @pytest.mark.parametrize("split_weights", [False, True])
+    def test_qwen4_ple_local_window(self, tmp_path, split_weights):
+        self._load_qwen4_ple_window(tmp_path, split_weights)
+
+    def test_qwen4_ple_dcp_resume(self, tmp_path, monkeypatch):
+        from mindspeed_mm.fsdp.checkpoint import dcp_checkpointer
+
+        # Plain CPU parameters need neither a training mesh nor accelerator synchronization.
+        monkeypatch.setattr(dcp_checkpointer, "get_parallel_state", lambda: None)
+        monkeypatch.setattr(dcp_checkpointer, "synchronize", lambda: None)
+        monkeypatch.setattr(dcp_checkpointer, "empty_cache", lambda: None)
+
+        reference, key = self._load_qwen4_ple_window(tmp_path, split_weights=True)
+        weight = reference.get_submodule(key).weight
+        optimizer = torch.optim.AdamW(reference.parameters(), lr=0.01)
+
+        def train_step(parameter, opt):
+            opt.zero_grad()
+            loss = parameter.square().mean()
+            loss.backward()
+            opt.step()
+            return loss.detach()
+
+        train_step(weight, optimizer)
+        checkpoint = str(tmp_path / "checkpoints")
+        dcp_checkpointer.DistributedCheckpointer.save(
+            checkpoint, {"model": reference, "optimizer": optimizer}, iteration=1,
+        )
+        restored, _ = self._make_qwen4_ple_window()
+        restored_weight = restored.get_submodule(key).weight
+        restored_optimizer = torch.optim.AdamW(restored.parameters(), lr=0.01)
+        dcp_checkpointer.DistributedCheckpointer.load(
+            checkpoint, {"model": restored, "optimizer": restored_optimizer}, load_strict=True,
+        )
+        torch.testing.assert_close(restored_weight, weight, rtol=0, atol=0)
+        torch.testing.assert_close(restored_optimizer.state[restored_weight], optimizer.state[weight], rtol=0, atol=0)
+        expected_loss = train_step(weight, optimizer)
+        resumed_loss = train_step(restored_weight, restored_optimizer)
+        torch.testing.assert_close(resumed_loss, expected_loss, rtol=0, atol=0)
+        torch.testing.assert_close(restored_weight, weight, rtol=0, atol=0)
+
     def _make_model(self):
         class TinyModel(nn.Module):
             def __init__(self):
