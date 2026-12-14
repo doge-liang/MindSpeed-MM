@@ -13,12 +13,15 @@ from mindspeed_mm.data.data_utils.func_utils.mm_plugin import (
     Qwen2VLPlugin,
     Qwen2OmniPlugin,
     Qwen3VLPlugin,
+    Qwen3VLHFAlignedPlugin,
     Qwen3OmniPlugin,
     GLM4VPlugin,
     _make_batched_images,
     _check_video_is_nested_images,
+    _strip_whitespace_around_image_placeholders,
     MMPluginMixin,
 )
+from mindspeed_mm.data.data_utils.func_utils.template import get_template_and_fix_tokenizer
 from tests.ut.utils import judge_expression
 
 
@@ -90,6 +93,52 @@ class TestGetMMPlugin(unittest.TestCase):
             judge_expression(False)  # Should not reach here
         except ValueError:
             judge_expression(True)  # Expected exception
+
+
+class TestQwen3VLHFAlignedPlugin(unittest.TestCase):
+    def test_image_placeholder_matches_official_segment_stripping(self):
+        content = "  question? \n\t<image> trailing\n<video>  "
+
+        result = _strip_whitespace_around_image_placeholders(content)
+
+        judge_expression(result == "question?<image>trailing\n<video>")
+
+    def test_image_processor_owns_official_pixel_resize(self):
+        tokenizer = MagicMock()
+        tokenizer.add_special_tokens.return_value = 0
+        image_processor = MagicMock()
+        image_processor.size = {}
+        image_processor.return_value = {"pixel_values": torch.ones(1)}
+        processor = MagicMock(
+            image_processor=image_processor,
+            video_processor=MagicMock(),
+            image_min_pixels=784,
+            image_max_pixels=50176,
+        )
+
+        template = get_template_and_fix_tokenizer(
+            tokenizer, "qwen3_vl_nothink_hf_aligned", processor=processor
+        )
+        plugin = template.mm_plugin
+        judge_expression(isinstance(plugin, Qwen3VLHFAlignedPlugin))
+        judge_expression(image_processor.min_pixels == 784)
+        judge_expression(image_processor.max_pixels == 50176)
+        judge_expression(image_processor.size["shortest_edge"] == 784)
+        judge_expression(image_processor.size["longest_edge"] == 50176)
+
+        with patch.object(
+            plugin, "_regularize_images", return_value={"images": [MagicMock()]}
+        ) as regularize_images:
+            plugin._get_mm_inputs(["image.png"], [], [], processor)
+            regularize_images.assert_called_once_with(
+                ["image.png"],
+                image_max_pixels=float("inf"),
+                image_min_pixels=0,
+                resample=False,
+            )
+            processor.image_min_pixels = 1024
+            plugin._get_mm_inputs(["image.png"], [], [], processor)
+        judge_expression(image_processor.size["shortest_edge"] == 784)
 
 
 class TestMMPluginMixin(unittest.TestCase):

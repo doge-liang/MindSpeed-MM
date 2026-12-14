@@ -17,6 +17,7 @@ import importlib.metadata
 import inspect
 import math
 import os
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from io import BytesIO
@@ -35,6 +36,15 @@ VIDEO_PLACEHOLDER = os.getenv("VIDEO_PLACEHOLDER", "<video>")
 IMAGE_PLACEHOLDER = os.getenv("IMAGE_PLACEHOLDER", "<image>")
 AUDIO_PLACEHOLDER = os.getenv("AUDIO_PLACEHOLDER", "<audio>")
 IGNORE_INDEX = -100
+
+
+def _strip_whitespace_around_image_placeholders(content):
+    segments = re.split(rf"({re.escape(IMAGE_PLACEHOLDER)})", content)
+    return "".join(
+        segment if segment == IMAGE_PLACEHOLDER else segment.strip()
+        for segment in segments
+    )
+
 
 # support newer transformers for qwen3omni
 try:
@@ -383,6 +393,9 @@ class MMPluginMixin:
 
 
 class BasePlugin(MMPluginMixin):
+    def configure_processor(self, processor: "MMProcessor") -> None:
+        """Apply template-specific settings to a newly loaded processor."""
+
     def process_messages(
             self,
             messages: List[Dict[str, str]],
@@ -580,6 +593,17 @@ class Qwen2VLPlugin(BasePlugin):
 
 @dataclass
 class Qwen3VLPlugin(Qwen2VLPlugin):
+    def _regularize_image_inputs(self, images, processor):
+        return self._regularize_images(
+            images,
+            image_max_pixels=getattr(processor, "image_max_pixels", 768 * 768),
+            image_min_pixels=getattr(processor, "image_min_pixels", 32 * 32),
+            resample=False,
+        )["images"]
+
+    def _normalize_message_content(self, message):
+        return message["content"]
+
     @override
     def _get_mm_inputs(
         self,
@@ -592,12 +616,7 @@ class Qwen3VLPlugin(Qwen2VLPlugin):
         video_processor: BaseImageProcessor = getattr(processor, "video_processor", None)
         mm_inputs = {}
         if len(images) != 0:
-            images = self._regularize_images(
-                images,
-                image_max_pixels=getattr(processor, "image_max_pixels", 768 * 768),
-                image_min_pixels=getattr(processor, "image_min_pixels", 32 * 32),
-                resample=False,
-            )["images"]
+            images = self._regularize_image_inputs(images, processor)
             mm_inputs.update(image_processor(images, return_tensors="pt"))
 
         if len(videos) != 0:
@@ -653,7 +672,7 @@ class Qwen3VLPlugin(Qwen2VLPlugin):
             timestamps = [0]
 
         for idx, message in enumerate(messages):
-            content = message["content"]
+            content = self._normalize_message_content(message)
             while IMAGE_PLACEHOLDER in content:
                 image_seqlen = (
                     image_grid_thw[num_image_tokens].prod() // image_merge_length if self.expand_mm_tokens else 1
@@ -695,6 +714,45 @@ class Qwen3VLPlugin(Qwen2VLPlugin):
             message["content"] = content
 
         return messages
+
+
+class Qwen3VLHFAlignedPlugin(Qwen3VLPlugin):
+    """Align Qwen3-VL image preprocessing with the HF processor."""
+
+    @override
+    def _preprocess_image(self, image: "ImageObject", **kwargs) -> "ImageObject":
+        return MMPluginMixin._preprocess_image(image, **kwargs)
+
+    @override
+    def configure_processor(self, processor: "MMProcessor") -> None:
+        image_processor = getattr(processor, "image_processor", None)
+        min_pixels = getattr(processor, "image_min_pixels", 32 * 32)
+        max_pixels = getattr(processor, "image_max_pixels", 768 * 768)
+        if hasattr(image_processor, "min_pixels"):
+            image_processor.min_pixels = min_pixels
+        if hasattr(image_processor, "max_pixels"):
+            image_processor.max_pixels = max_pixels
+        if hasattr(image_processor, "size") and isinstance(image_processor.size, dict):
+            image_processor.size["shortest_edge"] = min_pixels
+            image_processor.size["longest_edge"] = max_pixels
+
+    @override
+    def _regularize_image_inputs(self, images, processor):
+        return self._regularize_images(
+            images,
+            image_max_pixels=float("inf"),
+            image_min_pixels=0,
+            resample=False,
+        )["images"]
+
+    @override
+    def _normalize_message_content(self, message):
+        content = message["content"]
+        if message["role"] != "user":
+            return content
+        # Match the text segment stripping in official qwen-vl-finetune.
+        # https://github.com/QwenLM/Qwen3-VL/blob/96588727e44c78b25ba03ea03b8e12f7e64fd0da/qwen-vl-finetune/qwenvl/data/data_processor.py#L160-L186
+        return _strip_whitespace_around_image_placeholders(content)
 
 
 @dataclass
@@ -1264,6 +1322,7 @@ PLUGINS = {
     "qwen2_vl": Qwen2VLPlugin,
     "qwen2_omni": Qwen2OmniPlugin,
     "qwen3_vl": Qwen3VLPlugin,
+    "qwen3_vl_hf_aligned": Qwen3VLHFAlignedPlugin,
     "glm4.1v": GLM4VPlugin,
     "qwen3_omni": Qwen3OmniPlugin,
     "pixtral": PixtralPlugin,

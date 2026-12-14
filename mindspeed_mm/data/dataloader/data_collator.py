@@ -198,7 +198,9 @@ class DataCollatorForQwen2vl:
         process_args = ProcessorArguments(**dataset_param.preprocess_parameters.to_dict())
         tokenizer_module = load_tokenizer(process_args)
         tokenizer = tokenizer_module.get('tokenizer')
-        template = get_template_and_fix_tokenizer(tokenizer, dataset_param.basic_parameters.template)
+        template = get_template_and_fix_tokenizer(
+            tokenizer, dataset_param.basic_parameters.template, processor=tokenizer_module.get("processor")
+        )
         self.data_collator = MultiModalDataCollatorForSeq2Seq(
             template=template,
             pad_to_multiple_of=8,  # for shift short attention

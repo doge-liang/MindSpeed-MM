@@ -343,36 +343,55 @@ _register_template(
 )
 
 
-# copied from qwen template
-_register_template(
-    name="qwen3_vl",
-    params=RegisterParams(
-        format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
-        format_assistant=StringFormatter(slots=["{{content}}<|im_end|>\n"]),
-        format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
-        format_observation=StringFormatter(
-            slots=["<|im_start|>user\n<tool_response>\n{{content}}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"]
+def _register_qwen3_vl_template(
+    name,
+    plugin_name="qwen3_vl",
+    template_class=Template,
+):
+    """Register one Qwen3-VL variant over the shared chat format."""
+    _register_template(
+        name=name,
+        params=RegisterParams(
+            format_user=StringFormatter(
+                slots=[
+                    "<|im_start|>user\n{{content}}<|im_end|>\n"
+                    "<|im_start|>assistant\n"
+                ]
+            ),
+            format_assistant=StringFormatter(slots=["{{content}}<|im_end|>\n"]),
+            format_system=StringFormatter(
+                slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]
+            ),
+            format_observation=StringFormatter(
+                slots=[
+                    "<|im_start|>user\n<tool_response>\n{{content}}\n"
+                    "</tool_response><|im_end|>\n<|im_start|>assistant\n"
+                ]
+            ),
+            stop_words=["<|im_end|>"],
+            replace_eos=True,
         ),
-        stop_words=["<|im_end|>"],
-        replace_eos=True),
-    mm_plugin=get_mm_plugin(name="qwen3_vl", image_token="<|image_pad|>", video_token="<|video_pad|>"),
+        mm_plugin=get_mm_plugin(
+            name=plugin_name,
+            image_token="<|image_pad|>",
+            video_token="<|video_pad|>",
+        ),
+        template_class=template_class,
+    )
+
+
+_register_qwen3_vl_template(
+    name="qwen3_vl",
     template_class=ReasoningTemplate,
 )
 
 
-# copied from qwen template
-_register_template(
-    name="qwen3_vl_nothink",
-    params=RegisterParams(
-        format_user=StringFormatter(slots=["<|im_start|>user\n{{content}}<|im_end|>\n<|im_start|>assistant\n"]),
-        format_assistant=StringFormatter(slots=["{{content}}<|im_end|>\n"]),
-        format_system=StringFormatter(slots=["<|im_start|>system\n{{content}}<|im_end|>\n"]),
-        format_observation=StringFormatter(
-            slots=["<|im_start|>user\n<tool_response>\n{{content}}\n</tool_response><|im_end|>\n<|im_start|>assistant\n"]
-        ),
-        stop_words=["<|im_end|>"],
-        replace_eos=True),
-    mm_plugin=get_mm_plugin(name="qwen3_vl", image_token="<|image_pad|>", video_token="<|video_pad|>"),
+_register_qwen3_vl_template(name="qwen3_vl_nothink")
+
+
+_register_qwen3_vl_template(
+    name="qwen3_vl_nothink_hf_aligned",
+    plugin_name="qwen3_vl_hf_aligned",
 )
 
 
@@ -508,7 +527,7 @@ _register_template(
 )
 
 
-def get_template_and_fix_tokenizer(tokenizer: "PreTrainedTokenizer", template: str) -> "Template":
+def get_template_and_fix_tokenizer(tokenizer: "PreTrainedTokenizer", template: str, *, processor=None) -> "Template":
     r"""
     Gets chat template and fixes the tokenizer.
     """
@@ -517,6 +536,8 @@ def get_template_and_fix_tokenizer(tokenizer: "PreTrainedTokenizer", template: s
     if template is None:
         raise ValueError(
             "Template {} does not exist.".format(template))
+    if processor is not None:
+        template.mm_plugin.configure_processor(processor)
 
     stop_words = template.stop_words
     if template.replace_eos:

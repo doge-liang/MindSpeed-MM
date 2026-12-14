@@ -136,7 +136,7 @@ def get_qwen2vl_dataset(basic_param, preprocess_param, dataset_param):
 
     tokenizer_module = load_tokenizer(process_args)
     tokenizer, processor = tokenizer_module['tokenizer'], tokenizer_module['processor']
-    template = get_template_and_fix_tokenizer(tokenizer, data_args.template)
+    template = get_template_and_fix_tokenizer(tokenizer, data_args.template, processor=processor)
 
     args = get_args()
     consumed_samples = args.consumed_train_samples
