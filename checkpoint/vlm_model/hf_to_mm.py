@@ -290,6 +290,66 @@ def split_by_ep(_state_dict: STATE_DICT_T, _ep_size: int = 1, _num_experts: int 
     return ep_state_dicts
 
 
+def merge_local_experts_for_grouped_gemm(state_dict: STATE_DICT_T) -> None:
+    """Convert per-expert linear weights to Megatron GroupedMLP weights."""
+    pattern = re.compile(
+        r"^(.*\.mlp\.experts)\.local_experts\.(\d+)\.linear_fc([12])\.weight$"
+    )
+    grouped = {}
+    for key, value in list(state_dict.items()):
+        match = pattern.match(key)
+        if match is None:
+            continue
+        prefix, expert_idx, linear_idx = match.groups()
+        grouped.setdefault(prefix, {}).setdefault(int(expert_idx), {})[
+            int(linear_idx)
+        ] = (key, value)
+
+    if not grouped:
+        raise ValueError(
+            "Grouped GEMM conversion found no local expert weights; "
+            "check the converter mapping and model configuration"
+        )
+
+    for prefix, experts in grouped.items():
+        expert_indices = sorted(experts)
+        if expert_indices != list(range(len(expert_indices))) or any(
+            set(experts[expert_idx]) != {1, 2} for expert_idx in expert_indices
+        ):
+            raise ValueError(
+                f"Grouped GEMM conversion requires contiguous experts with matching fc1/fc2: {prefix}"
+            )
+
+        fc1_weights = [experts[idx][1][1] for idx in expert_indices]
+        fc2_weights = [experts[idx][2][1] for idx in expert_indices]
+        if any(weight.ndim != 2 for weight in fc1_weights + fc2_weights):
+            raise ValueError(f"Grouped GEMM conversion requires 2D weights: {prefix}")
+        if any(
+            fc1.shape[0] % 2 != 0
+            or fc1.shape[1] != fc2.shape[0]
+            or fc1.shape[0] // 2 != fc2.shape[1]
+            for fc1, fc2 in zip(fc1_weights, fc2_weights)
+        ):
+            raise ValueError(f"Incompatible expert weight shapes for grouped GEMM: {prefix}")
+
+        # GroupedMLP stores FC1 as a 2D parameter but reinterprets its contiguous
+        # storage as [num_local_experts, hidden_size, 2 * ffn_hidden_size].
+        # Keep the storage expert-major; concatenating on dim=1 would interleave
+        # experts by hidden row when GroupedMLP applies that view.
+        grouped_fc1 = torch.stack(
+            [weight.t().contiguous() for weight in fc1_weights], dim=0
+        )
+        state_dict[f"{prefix}.weight1"] = grouped_fc1.reshape(
+            grouped_fc1.shape[1], -1
+        )
+        state_dict[f"{prefix}.weight2"] = torch.cat(
+            [weight.t().contiguous() for weight in fc2_weights], dim=0
+        )
+        for expert in experts.values():
+            for key, _ in expert.values():
+                state_dict.pop(key)
+
+
 def merge_llm_weights_to_state_dict(vl_state_dict: STATE_DICT_T, llm_state_dict: STATE_DICT_T) -> STATE_DICT_T:
     # 过滤掉vl_state_dict中llm相关的键
     for key in list(vl_state_dict.keys()):
@@ -364,6 +424,12 @@ def convert_hf_to_mm(convert_config: ConvertVppMMConfig, ops: List[Operator], tp
     pt_path = getattr(convert_config, 'pt_path', None)
     parallel_config = convert_config.parallel_config
     num_experts = convert_config.common_model_config.num_experts
+    use_grouped_gemm = convert_config.common_model_config.moe_grouped_gemm
+    if use_grouped_gemm and (num_experts < parallel_config.ep_size or num_experts % parallel_config.ep_size):
+        raise ValueError(
+            f"GroupedMLP requires equal expert partitions: "
+            f"{num_experts} experts cannot be split across EP size {parallel_config.ep_size}"
+        )
     # 加载权重字典
     state_dict = load_from_hf(convert_config.hf_config.hf_dir, pt_path)
 
@@ -390,6 +456,9 @@ def convert_hf_to_mm(convert_config: ConvertVppMMConfig, ops: List[Operator], tp
     for ep_state_dict in ep_state_dicts:
         # 每个ep域对应的tp域拆分
         tp_state_dicts = split_by_tp(ep_state_dict, tp_patterns, parallel_config.tp_size, parallel_config.vit_tp_size, parallel_config.audio_tp_size)
+        if use_grouped_gemm:
+            for tp_state_dict in tp_state_dicts:
+                merge_local_experts_for_grouped_gemm(tp_state_dict)
         ep_tp_state_dicts.append(tp_state_dicts)
 
     # pp索引生成

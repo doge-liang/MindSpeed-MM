@@ -60,6 +60,36 @@ def copy_files_except_suffix(source_path: Path, target_path: Path, except_suffix
             print(f"Copied: {item} -> {destination}")
 
 
+def _expand_grouped_experts(state_dict: STATE_DICT_T, num_experts: int, ep_size: int) -> None:
+    suffix = ".mlp.experts."
+    prefixes = {
+        key.rsplit(".", 1)[0] for key in state_dict
+        if key.endswith((suffix + "weight1", suffix + "weight2"))
+    }
+    if not prefixes:
+        return
+    if num_experts < ep_size or num_experts % ep_size:
+        raise ValueError("GroupedMLP requires the number of experts to be divisible by EP size")
+    local_experts = num_experts // ep_size
+    for prefix in prefixes:
+        weight1 = state_dict.get(f"{prefix}.weight1")
+        weight2 = state_dict.get(f"{prefix}.weight2")
+        if weight1 is None or weight2 is None or weight1.ndim != 2 or weight2.ndim != 2:
+            raise ValueError(f"Expected paired 2D GroupedMLP weights for {prefix}")
+        hidden_size = weight1.shape[0]
+        if (weight2.shape[1] != hidden_size or weight2.shape[0] % local_experts
+                or weight1.shape[1] != 2 * weight2.shape[0]):
+            raise ValueError(f"Incompatible GroupedMLP weight shapes for {prefix}")
+        ffn_size = weight2.shape[0] // local_experts
+        # The packed FC1 storage is expert-major despite its 2D parameter shape.
+        fc1 = weight1.reshape(local_experts, hidden_size, 2 * ffn_size)
+        fc2 = weight2.reshape(local_experts, ffn_size, hidden_size)
+        for expert, (gate_up, down) in enumerate(zip(fc1, fc2)):
+            state_dict[f"{prefix}.local_experts.{expert}.linear_fc1.weight"] = gate_up.T
+            state_dict[f"{prefix}.local_experts.{expert}.linear_fc2.weight"] = down.T
+        del state_dict[f"{prefix}.weight1"], state_dict[f"{prefix}.weight2"]
+
+
 def load_from_mm(load_dir: Path,
                  vit_pp_list: PP_LAYER_NUM_T,
                  llm_pp_list: PP_LAYER_NUM_T,
@@ -68,7 +98,7 @@ def load_from_mm(load_dir: Path,
                  ep_size: int = 1,
                  num_experts: int = 1) -> List[STATE_DICT_T]:
     import mindspeed.megatron_adaptor  # noqa
-    save_iteration = load_dir.joinpath(LATEST_TXT).read_text()
+    save_iteration = load_dir.joinpath(LATEST_TXT).read_text().strip()
     save_dir = load_dir.joinpath(f"iter_{int(save_iteration):07}" if save_iteration != "release" else save_iteration)
 
     global_pp_size = max(
@@ -81,31 +111,24 @@ def load_from_mm(load_dir: Path,
     for tp_rank in range(tp_size):
         pp_state_dict = {}
         for pp_rank in range(global_pp_size):
-            if ep_size > 1:
-                for ep_rank in range(ep_size):
-                    if global_pp_size > 1:
-                        current_path = save_dir.joinpath(f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}_{int(ep_rank):03}")
-                    else:
-                        current_path = save_dir.joinpath(f"mp_rank_{int(tp_rank):02}_{int(ep_rank):03}")
-                    pt_path = current_path.joinpath(MEGATRON_CKPT_NAME)
-                    dict_ep = {}
-                    for param, tensor in torch.load(pt_path, map_location='cpu', weights_only=False)['model'].items():
-                        if tensor is not None:
-                            new_key = rename_pp_ep_parameter(param, vit_pp_list, llm_pp_list, audio_pp_list, pp_rank, ep_rank, ep_size, num_experts)
-                            dict_ep.update({new_key: tensor})
-                    pp_state_dict.update(dict_ep)
-            else:
+            for ep_rank in range(ep_size):
+                rank = f"mp_rank_{tp_rank:02d}"
                 if global_pp_size > 1:
-                    current_path = save_dir.joinpath(f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}")
-                else:
-                    current_path = save_dir.joinpath(f"mp_rank_{int(tp_rank):02}")
-                pt_path = current_path.joinpath(MEGATRON_CKPT_NAME)
-                print(str(pt_path).center(100, '_'))
-                # 注意output_layer存在_extra_state其值为None
-                pp_state_dict.update(
-                    {rename_pp_parameter(param, vit_pp_list, llm_pp_list, audio_pp_list, pp_rank): tensor
-                    for param, tensor in torch.load(pt_path, map_location='cpu', weights_only=False)['model'].items()
-                    if tensor is not None})
+                    rank += f"_{pp_rank:03d}"
+                if ep_size > 1:
+                    rank += f"_{ep_rank:03d}"
+                pt_path = save_dir / rank / MEGATRON_CKPT_NAME
+                shard = torch.load(pt_path, map_location="cpu", weights_only=False)["model"]
+                _expand_grouped_experts(shard, num_experts, ep_size)
+                for param, tensor in shard.items():
+                    if tensor is None:
+                        continue
+                    if ep_size > 1:
+                        key = rename_pp_ep_parameter(param, vit_pp_list, llm_pp_list, audio_pp_list,
+                                                     pp_rank, ep_rank, ep_size, num_experts)
+                    else:
+                        key = rename_pp_parameter(param, vit_pp_list, llm_pp_list, audio_pp_list, pp_rank)
+                    pp_state_dict[key] = tensor
         state_dicts.append(pp_state_dict)
     return state_dicts
 

@@ -136,7 +136,9 @@ class Qwen3VLViT(MultiModalModule):
             self.num_grid_per_side = int(config.max_position_embeddings**0.5)
         self.deepstack_visual_indexes = config.deepstack_visual_indexes
 
-        self.unfreeze_param_names = ['pos_embed', 'deepstack_layer']
+        self.unfreeze_param_names = getattr(
+            config, 'unfreeze_param_names', ['pos_embed', 'deepstack_layer']
+        )
 
     def rot_pos_emb(self, grid_thw: torch.Tensor) -> torch.Tensor:
         merge_size = self.spatial_merge_size

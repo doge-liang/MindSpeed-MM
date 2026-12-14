@@ -226,6 +226,9 @@ class CommonModelConfig(BaseModel):
     audio_num_layers: Optional[int] = None
     """audio模型层数"""
 
+    moe_grouped_gemm: bool = False
+    """是否将逐专家权重转换为Megatron GroupedMLP的连续权重"""
+
 
 # BaseModel/dataclasses注意要在field的下一行添加描述说明
 class ConvertVppMMConfig(BaseModel):

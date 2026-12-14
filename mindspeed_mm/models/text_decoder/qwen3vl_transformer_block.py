@@ -30,6 +30,7 @@ from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.extensions.transformer_engine import te_checkpoint
+from mindspeed_mm.models.common.sharded_state_dict import remap_layer_axis
 
 
 class Qwen3vlTransformerBlock(TransformerBlock):
@@ -44,6 +45,38 @@ class Qwen3vlTransformerBlock(TransformerBlock):
         post_process: bool = True,
     ):
         super().__init__(config=config, spec=spec, post_layer_norm=post_layer_norm, pre_process=pre_process, post_process=post_process)
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded_state_dict = super().sharded_state_dict(
+            prefix, sharded_offsets, metadata
+        )
+        pipeline_num_layers = getattr(self.config, "pipeline_num_layers", None)
+        if not pipeline_num_layers or not self.layers:
+            return sharded_state_dict
+        if isinstance(pipeline_num_layers[0], list):
+            num_layers = sum(sum(stage) for stage in pipeline_num_layers)
+            virtual_rank = parallel_state.get_virtual_pipeline_model_parallel_rank()
+            virtual_rank = virtual_rank if virtual_rank is not None else 0
+            pipeline_rank = parallel_state.get_pipeline_model_parallel_rank()
+            declared_layer_start = sum(
+                sum(stage) for stage in pipeline_num_layers[:virtual_rank]
+            ) + sum(pipeline_num_layers[virtual_rank][:pipeline_rank])
+        else:
+            num_layers = sum(pipeline_num_layers)
+            pipeline_rank = parallel_state.get_pipeline_model_parallel_rank()
+            declared_layer_start = sum(pipeline_num_layers[:pipeline_rank])
+
+        generic_layer_start = self.layers[0].layer_number - 1
+        for key, shard in sharded_state_dict.items():
+            shard_key = getattr(shard, "key", "")
+            if ".layers." in shard_key:
+                sharded_state_dict[key] = remap_layer_axis(
+                    shard,
+                    source_offset=generic_layer_start,
+                    target_offset=declared_layer_start,
+                    num_layers=num_layers,
+                )
+        return sharded_state_dict
 
     def _deepstack_process(
         self, hidden_states: torch.Tensor, visual_pos_masks: torch.Tensor, visual_embeds: torch.Tensor
@@ -138,7 +171,7 @@ class Qwen3vlTransformerBlock(TransformerBlock):
 
                         # add visual features to the hidden states of first several layers
                         if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                            hidden_states += deepstack_visual_embeds[layer_idx]
+                            hidden_states = hidden_states + deepstack_visual_embeds[layer_idx]
 
                     if (
                         torch.is_grad_enabled()
@@ -176,7 +209,7 @@ class Qwen3vlTransformerBlock(TransformerBlock):
 
         def custom(start: int, end: int):
             def custom_forward(
-                hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                hidden_states, attention_mask, context, context_mask, rotary_pos_emb, *deepstack_embeds
             ):
                 for index in range(start, end):
                     layer = self._get_layer(index)
@@ -196,33 +229,35 @@ class Qwen3vlTransformerBlock(TransformerBlock):
                             inference_context=None,
                             packed_seq_params=packed_seq_params,
                         )
+                    if index < len(deepstack_embeds):
+                        hidden_states = hidden_states + deepstack_embeds[index]
                 return hidden_states, context
 
             return custom_forward
 
         def checkpoint_handler(forward_func):
             """Determines whether to use the `te_checkpoint` or `tensor_parallel.checkpoint`"""
+            checkpoint_inputs = (
+                hidden_states,
+                attention_mask,
+                context,
+                context_mask,
+                rotary_pos_emb,
+                *(deepstack_visual_embeds or []),
+            )
             if self.config.fp8:
                 return te_checkpoint(
                     forward_func,
                     self.config.distribute_saved_activations,
                     tensor_parallel.random.get_cuda_rng_tracker,
                     parallel_state.get_tensor_model_parallel_group(),
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
+                    *checkpoint_inputs,
                 )
             else:
                 return tensor_parallel.checkpoint(
                     forward_func,
                     self.config.distribute_saved_activations,
-                    hidden_states,
-                    attention_mask,
-                    context,
-                    context_mask,
-                    rotary_pos_emb,
+                    *checkpoint_inputs,
                 )
 
         if self.config.recompute_method == 'uniform':
@@ -255,12 +290,13 @@ class Qwen3vlTransformerBlock(TransformerBlock):
                     hidden_states, context = checkpoint_handler(custom(layer_idx, layer_idx + 1))
                 else:
                     hidden_states, context = custom(layer_idx, layer_idx + 1)(
-                        hidden_states, attention_mask, context, context_mask, rotary_pos_emb
+                        hidden_states,
+                        attention_mask,
+                        context,
+                        context_mask,
+                        rotary_pos_emb,
+                        *(deepstack_visual_embeds or []),
                     )
-
-                # process deepstack visual embeds feature for qwen3vl
-                if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                    hidden_states += deepstack_visual_embeds[layer_idx]
 
         else:
             raise ValueError("Invalid activation recompute method.")

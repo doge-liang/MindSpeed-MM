@@ -25,10 +25,9 @@ from megatron.core.extensions.transformer_engine import (
     TERowParallelLinear
 )
 from megatron.core.transformer.mlp import MLP, MLPSubmodules
-from megatron.core.transformer.moe.experts import SequentialMLP
+from megatron.core.transformer.moe.experts import GroupedMLP, SequentialMLP
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
 from megatron.core.transformer.moe.shared_experts import SharedExpertMLP
-from megatron.core.transformer.transformer_block import TENorm
 from megatron.core.transformer.dot_product_attention import DotProductAttention
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.identity_op import IdentityOp
@@ -63,14 +62,17 @@ def get_mlp_module_spec(
         )
     else:
         # Mixture of experts with modules in megatron core.
-        if use_te and moe_grouped_gemm:
+        use_te_grouped_gemm = (
+            use_te and TEColumnParallelGroupedLinear is not None
+        )
+        if use_te and moe_grouped_gemm and not use_te_grouped_gemm:
+            return ModuleSpec(module=MoELayer)
+        if use_te_grouped_gemm and moe_grouped_gemm:
             linear_fc1 = TEColumnParallelGroupedLinear
             linear_fc2 = TERowParallelGroupedLinear
         else:
             linear_fc1 = ColumnParallelLinear
             linear_fc2 = RowParallelLinear
-
-        use_te_grouped_gemm = use_te and TEColumnParallelGroupedLinear is not None
 
         if use_shared_experts is not None:
             shared_experts = ModuleSpec(module=SharedExpertMLP,
@@ -82,21 +84,24 @@ def get_mlp_module_spec(
         else:
             shared_experts = None
 
+        if moe_grouped_gemm and not use_te:
+            expert_module = GroupedMLP
+            expert_submodules = None
+        else:
+            expert_module = SequentialMLP
+            expert_submodules = MLPSubmodules(
+                linear_fc1=linear_fc1,
+                linear_fc2=linear_fc2,
+            )
+
         return ModuleSpec(
             module=MoELayer,
-            submodules=(
-                MoESubmodules(
-                    experts=ModuleSpec(
-                        module=SequentialMLP,
-                        submodules=MLPSubmodules(
-                            linear_fc1=linear_fc1,
-                            linear_fc2=linear_fc2,
-                        )
-                    ),
-                    shared_experts=shared_experts
-                )
-                if not moe_grouped_gemm or use_te_grouped_gemm
-                else None
+            submodules=MoESubmodules(
+                experts=ModuleSpec(
+                    module=expert_module,
+                    submodules=expert_submodules,
+                ),
+                shared_experts=shared_experts,
             ),
         )
 

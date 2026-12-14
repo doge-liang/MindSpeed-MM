@@ -27,6 +27,7 @@ from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import make_viewless_tensor
 from mindspeed_mm.models.common.module import MultiModalModule
+from mindspeed_mm.models.common.sharded_state_dict import remap_layer_axis
 from mindspeed_mm.models.vision.projectors.multimodal_projector import MultimodalProjector
 
 
@@ -141,6 +142,38 @@ class Qwen3VLVisionTransformerLayer(TransformerLayer):
         else:
             deepstack_feature = None
         return output, context, deepstack_feature
+
+    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
+        sharded_state_dict = super().sharded_state_dict(
+            prefix, sharded_offsets, metadata
+        )
+
+        pipeline_num_layers = getattr(self.config, "pipeline_num_layers", None)
+        if not pipeline_num_layers:
+            return sharded_state_dict
+        if isinstance(pipeline_num_layers[0], list):
+            num_vision_layers = sum(sum(stage) for stage in pipeline_num_layers)
+        else:
+            num_vision_layers = sum(pipeline_num_layers)
+        for key, shard in sharded_state_dict.items():
+            sharded_state_dict[key] = remap_layer_axis(
+                shard,
+                target_offset=self.layer_number - 1,
+                num_layers=num_vision_layers,
+            )
+
+        if self.deepstack_layer is not None:
+            deepstack_visual_indexes = self.config.deepstack_visual_indexes
+            deepstack_index = deepstack_visual_indexes.index(self.layer_number - 1)
+            for key, shard in sharded_state_dict.items():
+                if ".deepstack_layer." in getattr(shard, "key", ""):
+                    sharded_state_dict[key] = remap_layer_axis(
+                        shard,
+                        target_offset=deepstack_index,
+                        num_layers=len(deepstack_visual_indexes),
+                        require_layer_axis=True,
+                    )
+        return sharded_state_dict
 
 
 class Qwen2VLVisionTransformerBlock(TransformerBlock):
