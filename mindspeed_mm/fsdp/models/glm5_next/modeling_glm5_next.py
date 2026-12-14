@@ -1066,6 +1066,14 @@ class Glm5NextTextLinearAttention(nn.Module):
                         disable_recompute=True,
                         use_optimized_bwd="Ascend950" in torch_npu.npu.get_device_name(query.device),
                     )
+                elif cu_seqlens is not None:
+                    _require_kernel(chunk_kda_bnsd, "kda_bnsd", "AscendC BSND KDA")
+                    kda = chunk_kda_bnsd
+                    kda_options = dict(
+                        qkv_layout="BSND",
+                        disable_recompute=True,
+                        cu_seqlens=cu_seqlens,
+                    )
                 core_attn_out, last_recurrent_state = kda(
                     q=query, k=key, v=value, g=g, beta=beta,
                     initial_state=recurrent_state if use_precomputed_states else None,
