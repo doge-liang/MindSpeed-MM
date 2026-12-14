@@ -1,0 +1,220 @@
+metadata:
+  model_id: Qwen/Qwen3-VL-30B-A3B-Instruct
+  model_source: HuggingFace
+  model_revision: 9c4b90e1e4ba969fd3b5378b57d966d725f1b86c
+  reference_training_script: qwen-vl-finetune/scripts/sft_30a3b_lora.sh
+  reference_revision: 96588727e44c78b25ba03ea03b8e12f7e64fd0da
+  training_method: LoRA
+  validation_scope: 4-NPU TP1-PP2-EP2
+  reference_global_batch_size: 128  # 32 GPUs * per-device 1 * grad-accum 4
+  experiment_global_batch_size: 4  # 4-NPU bounded 5,000-step run
+  train_samples: 20000
+  validation_samples: 2048
+  lora_equivalence: official q_proj/k_proj/v_proj/o_proj <-> MCore linear_qkv/linear_proj
+  lora_parameterization: independent q/k/v adapters over fused linear_qkv
+  input_scope: Image SFT only
+
+MM_TOOL_PATH: ./mindspeed_mm/tools/tools.json
+
+gpt_args:
+  use_mcore_models: true
+  tensor_model_parallel_size: 1
+  pipeline_model_parallel_size: 2
+  expert_model_parallel_size: 2
+  context_parallel_size: 1
+  micro_batch_size: 1
+  global_batch_size: 4
+  seq_length: 8192
+  vocab_size: 151936
+  make_vocab_size_divisible_by: 1
+  tokenizer_type: NullTokenizer
+  bf16: true
+  seed: 42
+  lr: 1.0e-5
+  lr_decay_style: cosine
+  lr_warmup_iters: 150  # 3% of the fixed 5,000-step run
+  weight_decay: 0.0
+  clip_grad: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.999
+  adam_eps: 1.0e-8
+  train_iters: 5000
+  load: ckpt/Qwen3-VL-30B-A3B-Instruct-mcore-tp1-pp2-ep2
+  save: outputs/qwen3vl-30b-mcore-lora
+  no_gradient_accumulation_fusion: true
+  no_masked_softmax_fusion: true
+  use_distributed_optimizer: true
+  use_flash_attn: true
+  use_fused_rmsnorm: true
+  use_fused_swiglu: true
+  moe_grouped_gemm: true
+  moe_permute_fusion: true
+  moe_token_dispatcher_type: alltoall
+  variable_seq_lengths: true
+  log_interval: 1
+  # No evaluation during training: checkpoints are saved every 100 steps and
+  # validation is run as a separate pass after training completes.
+  eval_interval: 10000
+  eval_iters: 0
+  save_interval: 100
+  ckpt_format: torch
+  num_workers: 4
+
+lora_args:
+  lora_r: 64
+  lora_alpha: 128
+  lora_dropout: 0.05
+  lora_split_qkv: true
+  lora_target_modules: linear_qkv,linear_proj
+
+model:
+  model_id: qwen3_vl
+  img_context_token_id: 151655
+  video_token_id: 151656
+  vision_start_token_id: 151652
+  text_encoder: null
+  video_encoder: null
+  text_decoder:
+    model_id: qwen3_lm
+    hidden_size: 2048
+    num_layers: 48
+    num_attention_heads: 32
+    num_query_groups: 4
+    kv_channels: 128
+    ffn_hidden_size: 6144
+    moe_intermediate_size: 768
+    num_moe_experts: 128
+    moe_router_topk: 8
+    norm_topk_prob: true
+    vocab_size: 151936
+    seq_length: 8192
+    max_position_embeddings: 262144
+    pipeline_num_layers: [20, 28]
+    position_embedding_type: mrope
+    rope_theta: 5000000
+    rope_scaling:
+      mrope_interleaved: true
+      mrope_section: [24, 20, 20]
+      rope_type: default
+    normalization: RMSNorm
+    layernorm_epsilon: 1.0e-6
+    init_method_std: 0.02
+    activation_func: silu
+    gated_linear_unit: true
+    add_bias_linear: false
+    add_qkv_bias: false
+    disable_bias_linear: true
+    group_query_attention: true
+    qk_layernorm: true
+    use_qk_norm: true
+    attention_softmax_in_fp32: true
+    router_gating_in_fp32: true
+    use_te: false
+    use_fused_rotary_pos_emb: true
+    gemm_gradient_accumulation_fusion: false
+    parallel_output: true
+    untie_embeddings_and_output_weights: true
+    hidden_dropout: 0.0
+    attention_dropout: 0.0
+    recompute_granularity: full
+    recompute_method: block
+    recompute_num_layers: 28
+    params_dtype: bf16
+    bf16: true
+    freeze: false
+  image_encoder:
+    vision_encoder:
+      model_id: qwen3vit
+      num_layers: 27
+      pipeline_num_layers: [27, 0]
+      deepstack_visual_indexes: [8, 16, 24]
+      hidden_size: 1152
+      llm_hidden_size: 2048
+      ffn_hidden_size: 4304
+      intermediate_size: 4304
+      init_method_std: 0.02
+      num_attention_heads: 16
+      max_position_embeddings: 2304
+      in_channels: 3
+      patch_size: 16
+      spatial_merge_size: 2
+      temporal_patch_size: 2
+      activation_func: gelu_pytorch_tanh
+      normalization: LayerNorm
+      layernorm_epsilon: 1.0e-6
+      add_bias_linear: true
+      add_bias_conv: true
+      gated_linear_unit: false
+      bias_activation_fusion: false
+      hidden_dropout: 0.0
+      attention_dropout: 0.0
+      attention_softmax_in_fp32: true
+      attention_mask_type: general
+      use_fused_rotary_pos_emb: true
+      freeze: true
+      unfreeze_param_names: []
+      params_dtype: bf16
+      bf16: true
+    vision_projector:
+      model_id: lnmlp
+      num_layers: 1
+      input_size: 1152
+      hidden_size: 2048
+      ffn_hidden_size: 4608
+      activation_func: gelu
+      normalization: LayerNorm
+      layernorm_epsilon: 1.0e-6
+      add_bias_linear: true
+      gated_linear_unit: false
+      bias_activation_fusion: false
+      freeze: true
+      params_dtype: bf16
+      bf16: true
+
+data:
+  dataset_param:
+    dataset_type: huggingface
+    attr:
+      images: image
+      videos: null
+      messages: conversations
+      role_tag: from
+      content_tag: value
+      user_tag: human
+      assistant_tag: gpt
+    preprocess_parameters:
+      model_name_or_path: ckpt/Qwen3-VL-30B-A3B-Instruct
+      use_fast_tokenizer: true
+      split_special_tokens: false
+      image_max_pixels: 50176
+      image_min_pixels: 784
+    basic_parameters:
+      template: qwen3_vl_nothink_hf_aligned
+      dataset_dir: data/cambrian-737k/Cambrian737k
+      dataset: data/cambrian-737k/split/cambrian_train_160k.jsonl
+      val_dataset: data/cambrian-737k/split/cambrian_validation_2k.jsonl
+      cache_dir: data/cache/qwen3vl-30b-mcore-lora-cambrian-50176
+      enable_thinking: false
+      train_on_prompt: false
+      mask_history: false
+      overwrite_cache: false
+      preprocessing_batch_size: 1000
+      preprocessing_num_workers: 16
+      max_samples: null
+      val_max_samples: null
+  dataloader_param:
+    pin_memory: true
+    shuffle: false
+    dataloader_mode: sampler
+    drop_last: true
+    sampler_type: BaseRandomBatchSampler
+    num_workers: 4
+    collate_param:
+      model_name: qwen3vl
+      ignore_pad_token_for_loss: true
+
+tools:
+  profile:
+    enable: false
+  memory_profile:
+    enable: false

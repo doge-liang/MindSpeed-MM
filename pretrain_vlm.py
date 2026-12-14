@@ -1,6 +1,9 @@
 # Copyright (c) 2023, NVIDIA CORPORATION.  All rights reserved.
 """Pretrain VLM (ViT+MLP+LLM) MODEL."""
 import os
+import sys
+from pathlib import Path
+from runpy import run_path
 os.environ["USE_TF"] = "FALSE"
 from copy import deepcopy
 from functools import partial
@@ -8,6 +11,9 @@ from typing import Dict, Any
 
 from datasets import Dataset
 import torch
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].endswith(".yaml"):
+    run_path(str(Path(__file__).with_name("mindspeed_mm") / "configs/read_yaml_config.py"))
 
 import mindspeed.megatron_adaptor
 from megatron.core import mpu

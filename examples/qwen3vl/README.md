@@ -19,6 +19,7 @@
   - [配置参数](#2-配置参数)
   - [启动微调](#3-启动微调)
   - [启动推理](#4-启动推理)
+- [Megatron-Core LoRA 图片 SFT](#megatron-core-lora-图片-sft)
 - [PMCC](#pmccprivacy-and-model-confidential-computing)
 - [环境变量声明](#环境变量声明)
 
@@ -383,6 +384,44 @@ NNODES: 一共几个节点
 ---
 
 <a id="jump5"></a>
+
+## Megatron-Core LoRA 图片 SFT
+
+本示例实现官方 `sft_30a3b_lora.sh` 对应的 30B 图像 LoRA SFT。默认 Megatron-Core 配置使用 4 卡 `TP1-PP2-EP2`，通过 `pretrain_vlm.py CONFIG.yaml` 启动。训练行为参考 [Qwen3-VL 官方 finetune 实现](https://github.com/QwenLM/Qwen3-VL/tree/96588727e44c78b25ba03ea03b8e12f7e64fd0da/qwen-vl-finetune)。
+
+为对齐官方 LoRA，该配置在语言注意力的融合输入投影 `linear_qkv` 内分别建立独立的 q、k、v adapter，并在输出投影 `linear_proj` 上建立 o adapter；四路均使用 rank 64、alpha 128、dropout 0.05。最大序列长度为 8192，micro batch 为 1，默认在 4 卡上以 `TP1-PP2-EP2`、global batch 4 训练 5000 步。视觉塔、projector 和基础模型参数保持冻结。独立 q/k/v adapter 支持 TP1 和 TP2；基础权重转换、训练和断点续训必须使用同一拓扑。
+
+先按实际环境修改 YAML 中的 Hugging Face processor、数据、基础 MCore checkpoint 和输出路径，再执行转换和训练：
+
+```bash
+HF_MODEL_DIR=ckpt/Qwen3-VL-30B-A3B-Instruct \
+MM_CKPT_DIR=ckpt/Qwen3-VL-30B-A3B-Instruct-mcore-tp1-pp2-ep2 \
+bash examples/qwen3vl/convert_qwen3vl_30B_mcore_lora.sh
+
+bash examples/qwen3vl/finetune_qwen3vl_30B_mcore_lora.sh
+```
+
+30B 配置启用了 `moe_grouped_gemm`，转换脚本会把逐专家权重物化为与 Megatron `GroupedMLP` 一致的 `weight1`/`weight2`，训练时加载对应的 grouped checkpoint。
+训练后，可用 `python3 -m checkpoint.common.merge_base_lora_weight` 将 adapter 合并到基座。传入基座、adapter 和输出目录，沿用训练的 TP/PP/EP 拓扑，并设置 `--lora_target_modules linear_qkv linear_proj --lora_r 64 --lora_alpha 128`。split-QKV 合并从基座目录的 `config.json` 读取 query group 数。基座转换时会保留原始配置，已有基座可从对应的 HF 模型目录补拷 `config.json`。合并后的 checkpoint 可通过 `mm-convert Qwen3VLMegatronConverter mm_to_hf` 导出，转换时会从 GroupedMLP 权重恢复各专家。
+
+合并工具以 `weights_only=True` 读取基座和 adapter。合并训练态 adapter 前，在原训练环境中将自己训练、来源可信的 checkpoint 导出为纯权重，再把 `--lora_save_dir` 指向导出目录：
+
+```bash
+python3 examples/qwen3vl/export_lora_weights.py \
+  outputs/qwen3vl-30b-mcore-lora/iter_0005000 \
+  outputs/qwen3vl-30b-lora-weights
+```
+
+正式 YAML 使用 `BaseRandomBatchSampler`，默认关闭确定性模式。复现精度与性能报告时，在 `gpt_args` 中添加 `use_deter_comp: true`（初始化时会开启 `HCCL_DETERMINISTIC` 和 `CLOSE_MATMUL_K_SHIFT`），再按固定 global-batch 计划启动：
+
+```bash
+python3 -m torch.distributed.run --nproc_per_node 4 \
+  examples/qwen3vl/run_qwen3vl_mcore_fixed_plan.py \
+  examples/qwen3vl/qwen3vl_mcore_lora_sft_30B.yaml \
+  data/cambrian-737k/split/cambrian_train_plan_gbs4.jsonl
+```
+
+启动脚本默认单机四卡，已验证 `TP1-PP2-EP2`、`TP2-PP1-EP2` 和 `TP2-PP2-EP1`。可通过 `NPUS_PER_NODE`、`NNODES`、`NODE_RANK`、`MASTER_ADDR` 和 `MASTER_PORT` 覆盖启动参数；修改设备规模时需同步调整 YAML 中的并行拓扑和 batch 配置。
 
 ## PMCC（Privacy and Model Confidential Computing）
 
