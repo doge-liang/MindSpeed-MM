@@ -25,6 +25,11 @@ from megatron.training import get_args
 from megatron.training.arguments import core_transformer_config_from_args
 
 from .utils import is_enable_lora, merge_dicts, modify_keys_with_dict, is_save_full_weight
+from .split_qkv_lora import (
+    configure_split_qkv_lora,
+    mark_sequence_parallel_lora_weights,
+    split_qkv_lora_forward,
+)
 
 
 def unwrap_model_wrapper(fn):
@@ -59,6 +64,7 @@ def model_provider_func_wrapper(model_provider_func):
         mm_model = getattr(args.mm, 'model', None)
         if is_enable_lora():
             from peft import LoraConfig, get_peft_model, PeftModel, LoraModel
+            from peft.tuners.lora.tp_layer import LoraParallelLinear
             from peft.tuners.tuners_utils import check_target_module_exists
             import mindspeed_mm.models.sora_model
             # Fix 1: Avoid KeyError in reset_lora_parameters (comment out bias init)
@@ -131,6 +137,36 @@ def model_provider_func_wrapper(model_provider_func):
             lora_config.target_modules = trainable_target_modules
 
             model = get_peft_model(model, lora_config)
+
+            for module in model.modules():
+                if isinstance(module, LoraParallelLinear):
+                    mark_sequence_parallel_lora_weights(module)
+
+            if getattr(args, "lora_split_qkv", False):
+                if "linear_qkv" not in args.lora_target_modules:
+                    raise ValueError(
+                        "--lora-split-qkv requires linear_qkv in "
+                        "--lora-target-modules"
+                    )
+                split_qkv_count = 0
+                for module_name, module in model.named_modules():
+                    if not (
+                        module_name.endswith("linear_qkv")
+                        and isinstance(module, LoraParallelLinear)
+                    ):
+                        continue
+                    parent_name = module_name.rsplit(".", 1)[0]
+                    parent_module = model.get_submodule(parent_name)
+                    configure_split_qkv_lora(
+                        module, parent_module.config, args.lora_dropout
+                    )
+                    split_qkv_count += 1
+                if split_qkv_count == 0:
+                    raise RuntimeError(
+                        "--lora-split-qkv was enabled, but no "
+                        "trainable linear_qkv modules were found"
+                    )
+
             model.add_module('module', model.get_base_model())
 
             def _hook(_module, _x_in, _x_out):
@@ -304,6 +340,9 @@ def patched_lora_forward(self, x: torch.Tensor, *args, **kwargs):
     - Preserves the forward pass behavior of LoRA layers
     - Ensures proper gradient flow through LoRA components
     """
+    if getattr(self, "split_qkv_lora_enabled", False):
+        return split_qkv_lora_forward(self, x, *args, **kwargs)
+
     # 0.18.1 Feature: Handle adapter_names parameter
     adapter_names = kwargs.pop("adapter_names", None)
     if adapter_names is not None:
