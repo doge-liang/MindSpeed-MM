@@ -1,3 +1,4 @@
+from shutil import copyfile
 from typing import cast, List
 
 from checkpoint.common.converter import Converter
@@ -178,6 +179,10 @@ class Qwen3VLMegatronConverter(Converter):
         """huggingface模型转换mindspeed-mm模型权重"""
         ops = Qwen3VLMegatronConverter._create_ops(cfg.hf_config.config)
         hf_to_mm.convert_hf_to_mm(cfg, ops, qwen3_vl_tp_patterns, [vision_schema, text_schema])
+        source_config = cfg.hf_config.hf_dir / "config.json"
+        base_config = cfg.mm_dir / "config.json"
+        if source_config.resolve() != base_config.resolve():
+            copyfile(source_config, base_config)
         # 安全管控权限
         set_directory_permissions(cfg.mm_dir)
 

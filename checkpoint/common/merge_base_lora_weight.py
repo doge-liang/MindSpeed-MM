@@ -25,97 +25,145 @@ merge_base_lora_weight
 
 
 import argparse
+import json
 import os
 import stat
 from pathlib import Path
 
-import mindspeed.megatron_adaptor
 import torch
-import torch_npu
 
+from checkpoint.common.constant import LATEST_TXT, MEGATRON_CKPT_NAME
 from checkpoint.common.permissions import set_directory_permissions
 
 
 def get_latest_iteration(path: Path) -> str:
     """从指定路径读取最新的迭代号."""
-    latest_txt = path.joinpath("latest_checkpointed_iteration.txt")
+    latest_txt = path / LATEST_TXT
     return latest_txt.read_text().strip() if latest_txt.exists() else 'release'
 
 
 def save_latest_checkpointed_iteration(save_dir: str, iteration: str):
     """保存最新的迭代号到指定目录."""
-    flags = os.O_WRONLY | os.O_CREAT
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     mode = stat.S_IWUSR | stat.S_IRUSR
-    with os.fdopen(os.open(os.path.join(save_dir, 'latest_checkpointed_iteration.txt'), flags, mode), 'w') as fout:
+    with os.fdopen(os.open(Path(save_dir) / LATEST_TXT, flags, mode), 'w') as fout:
         fout.write(iteration)
 
 
-def merge_model(base_dir: str, lora_dir: str, save_dir: str, pp_size, tp_size: int = 1):
+def _load_local_query_groups(base_dir: Path, tp_size: int) -> int:
+    config_path = base_dir / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        num_query_groups = config["text_config"]["num_key_value_heads"]
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Copy the original HF config.json to {base_dir} to merge split-QKV LoRA") from exc
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"Expected text_config.num_key_value_heads in {config_path}") from exc
+    if type(num_query_groups) is not int or num_query_groups < 1 or num_query_groups % tp_size:
+        raise ValueError(
+            f"text_config.num_key_value_heads in {config_path} must be a positive multiple of TP size {tp_size}"
+        )
+    return num_query_groups // tp_size
+
+
+def _target_lora_weights(state_dict, target_modules):
+    return (
+        name for name in state_dict
+        if ".lora_" in name and name.endswith(".weight") and any(module in name for module in target_modules)
+    )
+
+
+def merge_model(base_dir, lora_dir, save_dir, pp_size, tp_size=1, ep_size=1, *,
+                lora_target_modules, scaling, use_npu=False):
+    if min(tp_size, pp_size, ep_size) < 1:
+        raise ValueError("TP, PP and EP sizes must be positive")
+    base_dir = Path(base_dir)
+    save_dir = Path(save_dir)
+    if save_dir.resolve() in {base_dir.resolve(), Path(lora_dir).resolve()}:
+        raise ValueError("Merge output must be separate from both input checkpoints")
+    if (save_dir / LATEST_TXT).exists():
+        raise FileExistsError(f"Merge output already has a checkpoint: {save_dir}")
+    if use_npu:
+        import mindspeed.megatron_adaptor  # noqa: F401
+        import torch_npu  # noqa: F401
+    device = "npu" if use_npu else "cpu"
+
     # 获取基础模型和LoRA模型的迭代号
-    base_save_dir = Path(base_dir)
-    base_iteration = get_latest_iteration(base_save_dir)
-    base_save_dir = base_save_dir.joinpath(f"iter_{int(base_iteration):07}" if base_iteration != "release" else base_iteration)
+    base_iteration = get_latest_iteration(base_dir)
+    base_save_dir = base_dir.joinpath(f"iter_{int(base_iteration):07}" if base_iteration != "release" else base_iteration)
 
     lora_save_dir = Path(lora_dir)
     lora_iteration = get_latest_iteration(lora_save_dir)
     lora_save_dir = lora_save_dir.joinpath(f"iter_{int(lora_iteration):07}" if lora_iteration != "release" else lora_iteration)
 
-    # 保存最新的迭代号
-    save_latest_checkpointed_iteration(save_dir, 'release')
-
-    # 遍历每个 TP 和 PP 组合进行模型合并
+    local_groups = None
     for tp_rank in range(tp_size):
         for pp_rank in range(pp_size):
-            # 构建文件路径
-            if pp_size > 1:
-                base_current_path = base_save_dir.joinpath(f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}")
-                lora_current_path = lora_save_dir.joinpath(f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}")
-                save_pt_path = os.path.join(save_dir, 'release', f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}", 'model_optim_rng.pt')
-                rank_info = f"mp_rank_{int(tp_rank):02}_{int(pp_rank):03}"
-            else:
-                base_current_path = base_save_dir.joinpath(f"mp_rank_{int(tp_rank):02}")
-                lora_current_path = lora_save_dir.joinpath(f"mp_rank_{int(tp_rank):02}")
-                save_pt_path = os.path.join(save_dir, 'release', f"mp_rank_{int(tp_rank):02}", 'model_optim_rng.pt')
-                rank_info = f"mp_rank_{int(tp_rank):02}"
-            base_pt_path = base_current_path.joinpath("model_optim_rng.pt")
-            lora_pt_path = lora_current_path.joinpath("model_optim_rng.pt")
-
-            print(f"Base model path: {base_pt_path}".center(100, '_'))
-            print(f"Lora model path: {lora_pt_path}".center(100, '_'))
-
-            # 加载模型权重
-            if use_npu:
-                base_state_dict = torch.load(base_pt_path, map_location='npu')['model']
-                lora_state_dict = torch.load(lora_pt_path, map_location='npu')['model']
-            else:
-                base_state_dict = torch.load(base_pt_path, map_location='cpu')['model']
-                lora_state_dict = torch.load(lora_pt_path, map_location='cpu')['model']
-
-            # 合并权重
-            print(f"Merging Base model and Lora model in {rank_info}...")
-            merge_state_dict = lora_merge_to_base(base_state_dict, lora_state_dict, lora_target_modules, scaling)
-            del base_state_dict, lora_state_dict
-            # 保存合并后的权重
-            os.makedirs(os.path.dirname(save_pt_path), exist_ok=True)
-            torch.save({'model': merge_state_dict}, save_pt_path)
-            del merge_state_dict
-            if use_npu:
-                torch.npu.empty_cache()
+            for ep_rank in range(ep_size):
+                rank = f"mp_rank_{tp_rank:02d}"
+                if pp_size > 1:
+                    rank += f"_{pp_rank:03d}"
+                if ep_size > 1:
+                    rank += f"_{ep_rank:03d}"
+                shard = Path(rank) / MEGATRON_CKPT_NAME
+                print(f"Merging base and LoRA weights in {rank}...")
+                base = torch.load(base_save_dir / shard, map_location=device, weights_only=True)["model"]
+                lora = torch.load(lora_save_dir / shard, map_location=device, weights_only=True)["model"]
+                if local_groups is None and any(
+                    ".lora_qkv_" in name for name in _target_lora_weights(lora, lora_target_modules)
+                ):
+                    local_groups = _load_local_query_groups(base_dir, tp_size)
+                merged = lora_merge_to_base(base, lora, lora_target_modules, scaling, local_groups)
+                output = save_dir / "release" / shard
+                output.parent.mkdir(parents=True, exist_ok=True)
+                torch.save({"model": merged}, output)
+                del base, lora, merged
+                if use_npu:
+                    torch.npu.empty_cache()
+    save_latest_checkpointed_iteration(save_dir, "release")
 
 
-def lora_merge_to_base(base_state_dict, lora_state_dict, lora_target_modules, scaling):
-    """将LoRA的权重合并到基础模型权重中."""
-    merge_state_dict = base_state_dict  # 复制基础模型的权重
-    target_layers = set()
-    for name in lora_state_dict.keys():
-        if 'weight' in name and any(lora_target_module in name for lora_target_module in lora_target_modules):
-            target_layers.add(name.split('.lora_')[0])
-    for target_layer in target_layers:
-        lora_a_weight = lora_state_dict.get(target_layer + '.lora_A.default.weight', None)
-        lora_b_weight = lora_state_dict.get(target_layer + '.lora_B.default.weight', None)
-        if lora_a_weight is not None and lora_b_weight is not None:
-            merge_state_dict[target_layer + '.weight'].data.addmm_(lora_b_weight.data, lora_a_weight.data, alpha=scaling)
-    return merge_state_dict
+@torch.no_grad()
+def lora_merge_to_base(base_state_dict, lora_state_dict, lora_target_modules, scaling, num_query_groups=None):
+    """Merge adapter weights in place. num_query_groups is local to this TP shard."""
+    target_weights = list(_target_lora_weights(lora_state_dict, lora_target_modules))
+    target_layers = {name.split(".lora_", 1)[0] for name in target_weights}
+    split_layers = {
+        name.split(".lora_qkv_", 1)[0]
+        for name in target_weights if ".lora_qkv_" in name
+    }
+    for layer in target_layers:
+        if layer in split_layers:
+            if num_query_groups is None or num_query_groups < 1:
+                raise ValueError("Split-QKV merge requires a positive num_query_groups")
+            weight = base_state_dict[layer + ".weight"]
+            deltas = []
+            for proj in ("q", "k", "v"):
+                a_key = f"{layer}.lora_qkv_A.default.{proj}.weight"
+                b_key = f"{layer}.lora_qkv_B.default.{proj}.weight"
+                a = lora_state_dict.get(a_key)
+                b = lora_state_dict.get(b_key)
+                if a is None or b is None:
+                    raise ValueError(f"Missing split-QKV weight: {a_key if a is None else b_key}")
+                if (a.ndim != 2 or b.ndim != 2 or a.shape[1] != weight.shape[1]
+                        or a.shape[0] != b.shape[1] or b.shape[0] < num_query_groups
+                        or b.shape[0] % num_query_groups):
+                    raise ValueError(f"Invalid split-QKV shapes for {layer}.{proj}: {a.shape}, {b.shape}")
+                deltas.append((b @ a).reshape(num_query_groups, -1, a.shape[1]))
+            if deltas[1].shape != deltas[2].shape or sum(d.numel() for d in deltas) != weight.numel():
+                raise ValueError(f"Split-QKV delta dimensions do not match {layer}.weight")
+            # Megatron packs Q, K and V together within each query group.
+            weight.add_(torch.cat(deltas, dim=1).reshape_as(weight), alpha=scaling)
+        else:
+            a = lora_state_dict.get(layer + ".lora_A.default.weight")
+            b = lora_state_dict.get(layer + ".lora_B.default.weight")
+            if a is not None and b is not None:
+                weight = base_state_dict[layer + ".weight"]
+                if weight.dtype == a.dtype == b.dtype:
+                    weight.addmm_(b, a, alpha=scaling)
+                else:
+                    weight.add_(b @ a, alpha=scaling)
+    return base_state_dict
 
 
 def get_args():
@@ -123,11 +171,12 @@ def get_args():
     parser.add_argument("--base_save_dir", type=str, default="./your_converted_ckpt_dir/", help="Source path of checkpoint")
     parser.add_argument("--lora_save_dir", type=str, default="./your_lora_ckpt_path_to_save/", help="Source path of checkpoint")
     parser.add_argument("--merge_save_dir", type=str, default="./your_ckpt_path_to_merge_saved/", help="The path where the base and LoRA weights are merged and saved")
-    parser.add_argument("--lora_target_modules", type=str, nargs='+', help="The lora target modules")
+    parser.add_argument("--lora_target_modules", type=str, nargs='+', required=True, help="The lora target modules")
     parser.add_argument("--lora_alpha", type=int, default=16, help="The lora_alpha config value")
     parser.add_argument("--lora_r", type=int, default=8, help="The lora_r config value")
     parser.add_argument("--pp_size", type=int, default=1, help="Pipeline parallel model split sizes")
     parser.add_argument("--tp_size", type=int, default=1, help="Tensor model parallel world size")
+    parser.add_argument("--ep_size", type=int, default=1, help="Expert model parallel world size")
 
     args = parser.parse_args()
     return args
@@ -136,25 +185,9 @@ def get_args():
 if __name__ == '__main__':
     args = get_args()
 
-    base_save_dir = args.base_save_dir
-    lora_save_dir = args.lora_save_dir
-    merge_save_dir = args.merge_save_dir
-    lora_target_modules = args.lora_target_modules
-
-    lora_alpha = args.lora_alpha
-    lora_r = args.lora_r
-    scaling = lora_alpha / lora_r
-
-    pp_size = args.pp_size
-    tp_size = args.tp_size
-
-    use_npu = True
-
-    try:
-        os.makedirs(merge_save_dir, exist_ok=True)
-    except OSError as e:
-        print(f"Error creating directory:{e}")
-
-    merge_model(base_save_dir, lora_save_dir, merge_save_dir, pp_size, tp_size)
-    set_directory_permissions(Path(merge_save_dir))
+    merge_model(args.base_save_dir, args.lora_save_dir, args.merge_save_dir,
+                args.pp_size, args.tp_size, args.ep_size,
+                lora_target_modules=args.lora_target_modules, scaling=args.lora_alpha / args.lora_r,
+                use_npu=True)
+    set_directory_permissions(Path(args.merge_save_dir))
     print('Finished!')
