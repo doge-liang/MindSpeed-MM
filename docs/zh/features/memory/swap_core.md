@@ -25,7 +25,7 @@ Swap Core是一套HBM↔DDR异步换入换出（swap）通用底座，分两层�
 flowchart TB
     PLAN["swap_plan（YAML 配置）"]
     LOOP["训练循环"]
-    TENANT["租户（Op Replay / Act Stash）"]
+    TENANT["租户（Op Replay / Act Stash / Chunk Layer）"]
 
     MGR["SwapManager（接线层）"]
 
@@ -158,11 +158,12 @@ flowchart LR
 
 - **Op Replay（算子重放）**：建立在重计算（checkpoint）机制之上的策略。在前向时把作用域内白名单算子的输出异步换出到DDR，重计算时按路由直接从DDR取回、跳过该算子的重算，从而只缓存少量昂贵算子的输出，用可控的HBM预算 + DDR带宽换取大部分重算开销的消除。详见 [Op Replay](../optimization/op_replay.md)。
 - **Act Stash（激活暂存）**：激活offload的 `saved_tensors_hooks` 实现。在前向时把模块内autograd保存的激活张量打包（pack）换出到共享缓存，反向时按需取回（unpack），是仓库已有逐层激活offload（legacy实现）的另一种形态。详见 [Act Stash](act_stash.md)。
+- **Chunk Layer（层内分块）**：把一个 decoder 层的前向按序列切成多个子块在层内串行执行，块间需要传递的 carry（full-attention K/V、linear-attention/GDN 状态）经 `chunk_layer` 缓存换出HBM、反向按需取回，降低单层激活峰值；需与Act Stash组合。详见 [Chunk Layer](chunk_layer.md)。
 
 选型要点：
 
-- **两者可叠加**：Op Replay与Act Stash可同时开启，共享同一个SwapCache与 `swap_plan` 预算；覆盖范围天然互补（checkpoint内外各管一段）。叠加时按两者的总换出量设置 `capacity_mb`。
-- **选型建议**：重计算已开但算力有富余时，用Op Replay省去关键算子（matmul / attention）的重算；需要把checkpoint边界输入等autograd保存的激活换出DDR时，用Act Stash；两者组合实现checkpoint边界内外全覆盖。
+- **可叠加**：Op Replay、Act Stash、Chunk Layer 可同时开启，共享同一个SwapCache与 `swap_plan` 预算；其中Op Replay与Act Stash覆盖范围天然互补（checkpoint内外各管一段），Chunk Layer另有其 `chunk_layer` 缓存。叠加时按总换出量设置 `capacity_mb`。
+- **选型建议**：重计算已开但算力有富余时，用Op Replay省去关键算子（matmul / attention）的重算；需要把checkpoint边界输入等autograd保存的激活换出DDR时，用Act Stash；长序列下单层激活成为瓶颈、希望进一步拉长序列时，用Chunk Layer降低层内峰值。
 
 ## 注意事项
 
