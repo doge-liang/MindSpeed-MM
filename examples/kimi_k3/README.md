@@ -270,6 +270,8 @@ NODE_RANK: 当前节点序号
 |--------|----------|----------|----------|
 | `ulysses_parallel_size` | `parallel` | ulysses-cp 并行度 | 值为1时不开启，根据实际情况调整；|
 | `expert_parallel_size` | `parallel` | EP专家并行度 | 值为1时不开启，仅对MoE模型生效 |
+| `expert_data_parallel_size` | `parallel` | EDP专家数据并行度 | 默认为1，表示每个专家权重分片的副本数 |
+| `expert_fully_shard_parallel_size` | `parallel` | EFSDP专家权重分片数 | 省略时自动推导，显式配置时填写正整数 |
 | `ep_plan` | `parallel` | EP调度策略配置 | 包含`dispatcher`、`use_npu_fused_ops`等子字段，`dispatcher`可选`alltoall` |
 | `num_to_forward_prefetch` | `parallel->fsdp_plan` | 前向计算时预取后续层参数 | 减少通信等待开销 |
 | `num_to_backward_prefetch` | `parallel->fsdp_plan` | 反向计算时预取后续层参数 | 减少通信等待开销 |
@@ -313,7 +315,13 @@ NODE_RANK: 当前节点序号
 
 【EP并行配置】
 
-根据实际的需求配置`kimik3_config.yaml`中的`expert_parallel_size`（值为1时不开启EP）。
+在`parallel`下配置`expert_parallel_size`，设为1时不开启EP。开启EP时，EP、EFSDP、EDP需满足 `EP × EFSDP × EDP = 总卡数`：
+
+- 通常只需配置EP；不配`expert_fully_shard_parallel_size`时，EFSDP按 `总卡数 / (EP × EDP)` 自动计算，`expert_data_parallel_size`默认为1。
+- 自动算出的EFSDP不满足整除要求时，可通过修改`expert_data_parallel_size`来调整；若显式指定EFSDP，需同步配置EDP，使其乘积等于总卡数。注意增大EDP会减少专家权重分片数，增加单卡显存占用，建议在满足整除要求的前提下尽量取较小的EDP。
+- `config.json`中的`num_experts`须能被EP整除，`routed_expert_hidden_size`和`moe_intermediate_size`须能被EFSDP整除。
+
+例如，EP为64时，从128卡扩至384卡，按默认EDP=1会算出 `EFSDP = 384 / 64 = 6`，而Kimi-K3的`routed_expert_hidden_size`为3584，无法被6整除而报错。此时在`parallel`下增加`expert_data_parallel_size: 3`，使EFSDP变为2即可。
 
 【性能优化配置】
 
