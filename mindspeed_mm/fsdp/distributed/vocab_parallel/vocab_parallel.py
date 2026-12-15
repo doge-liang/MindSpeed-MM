@@ -18,7 +18,6 @@ from functools import partial
 
 import torch
 from torch.distributed import DeviceMesh
-from torch.distributed.fsdp import fully_shard
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from mindspeed_mm.fsdp.distributed.parallel_state import get_parallel_state
@@ -166,7 +165,39 @@ def bind_vp_forward(module, vp_plan, vp_group, name: str) -> None:
     module.vp_prefetch = partial(vp_prefetch, module, vp_group=vp_group, vp_plan=vp_plan)
 
 
-def _setup_device_embedding(model, embedding, fsdp_plan, name, weight_name, window) -> None:
+def _register_vocab_weight(embedding, local_weight, mesh) -> None:
+    """Expose the global table to DCP while sharing the VP owner's local storage."""
+    distributed = DTensor.from_local(
+        local_weight,
+        mesh,
+        (Shard(0), Replicate(), Replicate()),
+        shape=torch.Size((embedding.num_embeddings, embedding.embedding_dim)),
+        stride=(embedding.embedding_dim, 1),
+        run_check=False,
+    )
+    embedding.register_parameter(
+        "weight", torch.nn.Parameter(distributed, requires_grad=embedding.weight.requires_grad)
+    )
+
+
+def _exclude_vocab_embeddings_from_fsdp(model, fsdp_plan, embeddings) -> None:
+    """Keep VP weights out of ancestor FSDP units without dropping shared wildcard rules."""
+    names = {name for name, _ in embeddings}
+    ignored = fsdp_plan.ignored_modules or []
+    fsdp_plan.ignored_modules = ignored + [name for name, _ in embeddings if name not in ignored]
+
+    # An explicit FSDP plan containing only VP tables would otherwise match no remaining modules.
+    vp_only = set()
+    for pattern in fsdp_plan.apply_modules or []:
+        if any(module_name_match(pattern, name) for name in names):
+            matches = {name for name, _ in model.named_modules() if module_name_match(pattern, name)}
+            if matches <= names:
+                vp_only.add(pattern)
+    if vp_only:
+        fsdp_plan.apply_modules = [pattern for pattern in fsdp_plan.apply_modules if pattern not in vp_only]
+
+
+def _setup_device_embedding(model, embedding, weight_name, window) -> None:
     """Keep the embedding on the accelerator, sharded over the vocabulary group.
 
     This is the layout of the device-resident baseline: an ordinary vocabulary-parallel parameter whose
@@ -174,38 +205,16 @@ def _setup_device_embedding(model, embedding, fsdp_plan, name, weight_name, wind
     sparse ledger and its merge stay out of the way (see ``get_vocab_embeddings``, which only reports
     embeddings that own a ledger).
     """
-    parallel_state = get_parallel_state()
     weight = embedding.weight
-    if isinstance(weight, DTensor):
-        raise RuntimeError("[Vocabulary Parallel] Embedding weight is already distributed.")
 
     # Allocate this rank's window directly: the model is built on meta, so this real allocation is what
     # the weight loader fills and what FSDP leaves alone. Zeros keeps both placements bit-identical.
     local_weight = torch.zeros(window, embedding.embedding_dim, dtype=weight.dtype,
                                device=get_device_type())
-    # The window is sharded over vp and replicated over vfsdp/vdp, so the checkpoint keeps the whole
-    # embedding as the parameter's global shape.
-    distributed = DTensor.from_local(
-        local_weight,
-        parallel_state.vocab_device_mesh,
-        (Shard(0), Replicate(), Replicate()),
-        shape=torch.Size((embedding.num_embeddings, embedding.embedding_dim)),
-        stride=torch.Size((embedding.embedding_dim, 1)),
-        run_check=False,
-    )
-    embedding.register_parameter(
-        "weight", torch.nn.Parameter(distributed, requires_grad=weight.requires_grad)
-    )
+    _register_vocab_weight(embedding, local_weight, get_parallel_state().vocab_device_mesh)
     embedding._vp_fetcher = DeviceRowFetcher()
 
-    # The embedding is an accelerator parameter now: it has to be visible to the optimizer and to FSDP,
-    # while the ancestor FSDP units must not take it over (it is already sharded over the vocab group).
     set_host_resident(model, host_resident=False)
-    if fsdp_plan is not None:
-        patterns = list(getattr(fsdp_plan, "ignored_modules", None) or [])
-        if f"{name}.ngram_embedding" not in patterns:
-            patterns.append(f"{name}.ngram_embedding")
-        fsdp_plan.ignored_modules = patterns
     print_rank(
         logger.info,
         f"[Vocabulary Parallel] embedding on device: <{weight_name}> sharded over the vocabulary group "
@@ -235,6 +244,8 @@ def vocab_parallelize_modules(
     embeddings = []
     for name, module in vp_modules:
         embedding = module.ngram_embedding
+        if isinstance(embedding.weight, DTensor):
+            raise RuntimeError("[Vocabulary Parallel] Embedding weight is already distributed.")
         window = _check_embedding_options(embedding, vp_size)
         # The row window and the loss normalization are layout-independent: every rank owns one window
         # and the return all-to-all divides by the ranks the loss is averaged over.
@@ -244,13 +255,17 @@ def vocab_parallelize_modules(
         embedding._vp_output_dtype = output_dtype
         embedding._vp_host_resident = plan.host_by_cpu
 
+        embedding_name = f"{name}.ngram_embedding"
+        weight_name = f"{embedding_name}.weight"
         if plan.host_by_cpu:
-            _setup_host_embedding(model, embedding, name, plan, fsdp_plan, window)
+            _setup_host_embedding(model, embedding, weight_name, plan, window)
         else:
-            _setup_device_embedding(model, embedding, fsdp_plan, name,
-                                    f"{name}.ngram_embedding.weight", window)
+            _setup_device_embedding(model, embedding, weight_name, window)
         bind_vp_forward(module, plan, vp_group, name)
-        embeddings.append((f"{name}.ngram_embedding", embedding))
+        embeddings.append((embedding_name, embedding))
+
+    if fsdp_plan is not None:
+        _exclude_vocab_embeddings_from_fsdp(model, fsdp_plan, embeddings)
 
     # The per-step paths (optimizer member, clipping) read this instead of walking the module tree.
     model._vocab_embeddings = embeddings
@@ -283,40 +298,8 @@ def _check_embedding_options(embedding, vp_size) -> int:
     return embedding.num_embeddings // vp_size
 
 
-def _shard_embedding_weight(embedding: torch.nn.Embedding, window: int) -> None:
-    """Replace ``embedding.weight`` with this rank's contiguous row window."""
-    weight = embedding.weight
-    if weight.shape[0] == window:
-        return
-
-    if not weight.is_meta:
-        raise RuntimeError(
-            "[Vocabulary Parallel] expects a meta embedding weight: VP must run before "
-            "to_empty_if_needed so that only this rank's window is ever allocated. "
-            "Set training.init_model_with_meta_device: true; otherwise every rank "
-            "materializes the whole embedding (and any already-loaded values are discarded here)."
-        )
-    # Allocate the real window here: the DTensor and the step's host-to-device copies need pinned host
-    # memory, and this runs before ``to_empty_if_needed``.
-    try:
-        new_weight = torch.empty(window, embedding.embedding_dim, dtype=weight.dtype,
-                                 device="cpu", pin_memory=True)
-    except Exception as exc:
-        logger.warning("[Vocabulary Parallel] pinned host allocation failed (%s); using pageable memory",
-                       exc)
-        new_weight = torch.empty(window, embedding.embedding_dim, dtype=weight.dtype, device="cpu")
-
-    embedding.register_parameter("weight", torch.nn.Parameter(new_weight, requires_grad=weight.requires_grad))
-
-
-def _setup_host_embedding(model, embedding, name, plan, fsdp_plan, window) -> None:
-    """Keep the embedding on the host, one row window per vocabulary rank.
-
-    The window is a DTensor over the vocabulary mesh with a size-one ``vfsdp`` shard, so FSDP owns it as
-    an ordinary parameter and the checkpoint needs no window-specific keys; the sparse member updates it
-    through the row ledger that every lookup feeds.
-    """
-    weight_name = f"{name}.ngram_embedding.weight"
+def _setup_host_embedding(model, embedding, weight_name, plan, window) -> None:
+    """Keep one pinned row window per VP rank and collect sparse gradients on the host."""
     if not is_host_resident_param(model, weight_name):
         # Vocabulary parallelism owns this parameter's placement, so it declares the pattern here:
         # every model would otherwise have to list it (Qwen3.8 does, new models need not).
@@ -329,29 +312,22 @@ def _setup_host_embedding(model, embedding, name, plan, fsdp_plan, window) -> No
             f"model._no_placement_params",
         )
 
-    _shard_embedding_weight(embedding, window)
-    # Express the window as a DTensor over the vocabulary mesh: the global shape is the whole
-    # embedding, so the checkpoint uses plain parameter names, and the size-one vfsdp dim lets FSDP
-    # own it without moving the window to the accelerator.
-    host_mesh = get_parallel_state().vocab_host_mesh
-    distributed = DTensor.from_local(
-        embedding.weight,
-        host_mesh[("vp", "vdp")],
-        (Shard(0), Replicate()),
-        shape=torch.Size((embedding.num_embeddings, embedding.embedding_dim)),
-        stride=torch.Size((embedding.embedding_dim, 1)),
-        run_check=False,
-    )
-    embedding.register_parameter(
-        "weight", torch.nn.Parameter(distributed, requires_grad=embedding.weight.requires_grad)
-    )
-    fully_shard(embedding, mesh=host_mesh["vfsdp"])
-    # FSDP re-places the DTensor and copies this rank's window into pageable memory; pin it again
-    # because the row fetch and CpuSparseAdam read and write this buffer.
-    _window = embedding.weight.to_local()
-    if not _window.is_pinned():
-        embedding.weight.data._local_tensor = _window.pin_memory()
-    _release_from_fsdp_plan(fsdp_plan, name)
+    weight = embedding.weight
+    if not weight.is_meta and weight.shape[0] != window:
+        raise RuntimeError(
+            "[Vocabulary Parallel] sharding an existing full embedding would discard its values. "
+            "Set training.init_model_with_meta_device: true."
+        )
+    # A singleton FSDP shard would copy the window into pageable storage.
+    parallel_state = get_parallel_state()
+    if not weight.is_meta and weight.is_pinned():
+        local_weight = weight.detach()
+    else:
+        local_weight = torch.empty(window, embedding.embedding_dim, dtype=weight.dtype,
+                                   device="cpu", pin_memory=True)
+        if not weight.is_meta:
+            local_weight.copy_(weight.detach())
+    _register_vocab_weight(embedding, local_weight, parallel_state.vocab_host_mesh)
 
     if embedding.weight.dtype != torch.float32:
         print_rank(
@@ -361,7 +337,6 @@ def _setup_host_embedding(model, embedding, name, plan, fsdp_plan, window) -> No
             f"(the reference keeps an FP32 master). Leave model.dtype unset or set it to fp32.",
         )
 
-    parallel_state = get_parallel_state()
     embedding._vp_row_grad = VocabRowGrad(
         # The ledger carries this rank's window, not the embedding's global shape.
         shape=(window, embedding.embedding_dim),
@@ -377,13 +352,3 @@ def _setup_host_embedding(model, embedding, name, plan, fsdp_plan, window) -> No
         f"window={window}, vocab range=[{embedding._vp_vocab_start_index}, "
         f"{embedding._vp_vocab_end_index})",
     )
-
-
-def _release_from_fsdp_plan(fsdp_plan, name) -> None:
-    """Drop the module from the global FSDP plan: it is already a unit of its own."""
-    if fsdp_plan is None:
-        return
-    fsdp_plan.apply_modules = [
-        pattern for pattern in fsdp_plan.apply_modules
-        if not module_name_match(pattern, f"{name}.ngram_embedding")
-    ]

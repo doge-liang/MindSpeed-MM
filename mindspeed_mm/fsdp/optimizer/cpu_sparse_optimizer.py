@@ -14,10 +14,8 @@
 
 """SparseAdam for host-resident embeddings whose gradient arrives as a row ledger.
 
-The parameters are DTensors: each rank owns one row window on a size-one ``vfsdp`` shard, so FSDP treats
-them as ordinary parameters and the moments are sharded DTensors too. The checkpoint therefore needs no
-window-specific keys; the ledger stays on the host and each step applies the standard sparse Adam update
-to a parameter's local shard.
+The weights and moments share the same VP layout. Each step updates their local row windows,
+while the global DTensor shapes let checkpoints use ordinary parameter names.
 """
 import logging
 

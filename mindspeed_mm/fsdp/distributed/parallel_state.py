@@ -113,7 +113,7 @@ class ParallelState(metaclass=Singleton):
         self.register_funcs(self.ep_fsdp_device_mesh, mesh_dim_names)
 
 
-        # create VP/VDP groups. ``vfsdp`` is the size-one shard dim FSDP adopts for the host table.
+        # VP owns the row windows. Both storage backends keep a singleton vfsdp axis.
         mesh_dim_names = ("vp", "vfsdp", "vdp")
         mesh_shape = (self.vocab_parallel_size,)
         self.vocab_data_parallel_size = get_last_mesh_dim(mesh_shape)
@@ -122,8 +122,7 @@ class ParallelState(metaclass=Singleton):
         self.vocab_device_mesh = init_device_mesh(device_type=get_device_type(), mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names)
         self.register_funcs(self.vocab_device_mesh, mesh_dim_names)
 
-        # The host table's metadata uses the same layout on a cpu mesh: FSDP adopts it through the
-        # size-one vfsdp shard without moving the table to the accelerator.
+        # Use the same row ownership for host storage and device-side routing.
         self.vocab_host_mesh = init_device_mesh(
             device_type="cpu", mesh_shape=mesh_shape, mesh_dim_names=mesh_dim_names
         )
