@@ -47,6 +47,38 @@ from mindspeed_mm.fsdp.utils.device import prime_cpu_affinity_binding
 logger = logging.getLogger(__name__)
 
 
+def _dhp_residency_modules(model, mode: str) -> tuple[torch.nn.Module, ...]:
+    if mode == "none":
+        return ()
+    if mode == "vision":
+        unwrapped = getattr(model, "module", model)
+        root = getattr(getattr(unwrapped, "model", None), "visual", None)
+        if root is None:
+            return ()
+    elif mode == "all":
+        root = model
+    else:
+        raise ValueError("DHP weight_residency must be none, vision, or all")
+    return tuple(dict.fromkeys(
+        module for module in root.modules()
+        if hasattr(module, "set_reshard_after_forward") and hasattr(module, "set_reshard_after_backward")
+    ))
+
+
+def _set_reshard_flags(modules, *, after_forward: bool, after_backward: bool):
+    for module in modules:
+        for setter, value in ((module.set_reshard_after_forward, after_forward),
+                              (module.set_reshard_after_backward, after_backward)):
+            try:
+                setter(value, recurse=False)
+            except TypeError as exc:
+                if not any(message in str(exc) for message in (
+                    "unexpected keyword argument 'recurse'", "takes no keyword arguments",
+                )):
+                    raise
+                setter(value)
+
+
 class TrainEngine:
     """Training engine that manages the main training loop and operations."""
 
@@ -89,6 +121,30 @@ class TrainEngine:
 
         # Token counter for TensorBoard token statistics (no-op unless enabled).
         self.token_counter = TokenCounter()
+        self.dhp_router = None
+        if args.features.dhp.enabled:
+            from mindspeed_mm.fsdp.train.dhp_text import DHPTextRouter
+
+            ps = get_parallel_state()
+            world_size = torch.distributed.get_world_size()
+            if (
+                world_size < 2
+                or ps.fully_shard_parallel_size != world_size
+                or ps.get_dp_group_size() != world_size
+                or ps.tensor_parallel_size != 1
+                or ps.expert_parallel_size != 1
+                or ps.is_cp_enable()
+                or args.parallel.fsdp_plan.cpu_offload
+            ):
+                raise ValueError("DHP text training needs one fixed all-rank FSDP mesh and static CP, TP and EP of 1")
+            unwrapped = getattr(self.model, "module", self.model)
+            visual = getattr(getattr(unwrapped, "model", None), "visual", None)
+            # Use the actual tower after freezing and FSDP wrapping. Partly
+            # frozen towers do not match either full-stage calibration.
+            flags = {p.requires_grad for p in visual.parameters()} if visual is not None else set()
+            vision_trainable = flags.pop() if len(flags) == 1 else None
+            self.dhp_router = DHPTextRouter(args.features.dhp, getattr(unwrapped, "config", None),
+                                            vision_trainable=vision_trainable)
 
         # Load checkpoint if specified
         if args.training.load:
@@ -199,8 +255,102 @@ class TrainEngine:
         if output_router_logits:
             batch_data.update(output_router_logits=True)
 
+    def _dhp_text_step(self, train_dataloader_iter):
+        accumulation_steps = self.args.training.gradient_accumulation_steps
+        # Route the original host batch. H2D of every rank's entire replicated video pool
+        # would defeat routing and keep all microbatches' device allocations live.
+        microbatches = self.dhp_router.prepare_step(lambda: next(train_dataloader_iter), accumulation_steps)
+        # Each routed count already includes every unique target in its replicated logical pool.
+        valid_tokens = sum(batch.valid_tokens for batch in microbatches)
+        global_loss_sum = None
+        residency_mode = getattr(self.dhp_router, "weight_residency", "none")
+        residency_modules = _dhp_residency_modules(self.model, residency_mode)
+        completed = False
+        try:
+            for index, prepared in enumerate(microbatches):
+                is_last = index == len(microbatches) - 1
+                configure_hsdp_gradient_sync(self.model, is_last)
+                if residency_modules:
+                    _set_reshard_flags(residency_modules, after_forward=False, after_backward=is_last)
+                local_loss_sum = self._dhp_forward_backward(prepared, valid_tokens)
+                if global_loss_sum is None:
+                    global_loss_sum = local_loss_sum.clone()
+                else:
+                    global_loss_sum.add_(local_loss_sum)
+            completed = True
+        finally:
+            if residency_modules:
+                try:
+                    _set_reshard_flags(residency_modules, after_forward=True, after_backward=True)
+                finally:
+                    if not completed:
+                        for module in residency_modules:
+                            if hasattr(module, "reshard"):
+                                module.reshard()
+
+        torch.distributed.all_reduce(global_loss_sum, op=torch.distributed.ReduceOp.SUM)
+        global_loss = (global_loss_sum / valid_tokens).item()
+        return {"loss": global_loss, "total loss": global_loss}
+
+    def _dhp_forward_backward(self, prepared, valid_tokens):
+        inputs = {"input_ids": prepared.input_ids}
+        use_sparse_lm_head = (getattr(self.dhp_router, "sparse_lm_head", False)
+                              and not getattr(self.model, "enable_chunk_loss", False))
+        labels = prepared.local_labels.flatten()
+        if use_sparse_lm_head:
+            valid = (labels != -100).nonzero().flatten()
+            # Visit lm_head in both passes even when this rank has no targets.
+            inputs["logits_to_keep"] = valid if valid.numel() else labels.new_zeros((1,))
+            if valid.numel():
+                inputs["labels"] = labels.index_select(0, valid)
+        else:
+            inputs["labels"] = labels
+        if prepared.pixel_values_videos is not None:
+            inputs.update(pixel_values_videos=prepared.pixel_values_videos, video_grid_thw=prepared.video_grid_thw)
+        if prepared.attention_mask is not None:
+            inputs["attention_mask"] = prepared.attention_mask
+            inputs["dhp_validated_attention_mask"] = True
+        if prepared.position_ids is not None:
+            inputs["position_ids"] = prepared.position_ids
+        if prepared.visual_positions is not None:
+            inputs["dhp_visual_positions"] = prepared.visual_positions
+        if prepared.source_grid is not None:
+            inputs["dhp_source_grid_thw"] = prepared.source_grid
+        param_dtype = self.args.parallel.fsdp_plan.param_dtype
+        float_dtype = get_dtype(param_dtype) if param_dtype else None
+        inputs = move_to_device(inputs, float_dtype)
+        if prepared.video_grid_tuples is not None:
+            inputs["dhp_video_grid_tuples"] = prepared.video_grid_tuples
+        if prepared.source_grid_tuples is not None:
+            inputs["dhp_source_grid_tuples"] = prepared.source_grid_tuples
+        if prepared.segment_lengths is not None:
+            inputs["dhp_segment_lengths"] = prepared.segment_lengths
+        if prepared.vision_transfer is not None:
+            inputs["dhp_vision_transfer"] = prepared.vision_transfer
+        if prepared.vision_owners is not None:
+            inputs["dhp_vision_owners"] = prepared.vision_owners
+        if prepared.replicated_vision:
+            inputs["dhp_replicated_vision"] = True
+        labels = inputs.pop("labels", None)
+        TrainingContext().set_training_stage(TrainingStage.FORWARD)
+        output = self.model(**inputs, dhp_context=prepared.context, use_cache=False)
+        inputs.pop("pixel_values_videos", None)
+        if labels is None:
+            loss_sum = output.logits.float().sum() * 0.0
+        else:
+            logits = output.logits.float().flatten(0, -2)
+            loss_sum = torch.nn.functional.cross_entropy(logits, labels, ignore_index=-100, reduction="sum")
+        # FSDP averages gradients across the fixed world mesh; the denominator covers the whole step.
+        loss = loss_sum * (self.dhp_router.world_size / valid_tokens)
+        TrainingContext().set_training_stage(TrainingStage.BACKWARD)
+        loss.backward()
+
+        return loss_sum.detach()
+
     def train_step(self, train_dataloader_iter):
         """Perform a single training step with gradient accumulation."""
+        if self.dhp_router is not None:
+            return self._dhp_text_step(train_dataloader_iter)
         args = self.args
         global_aux_loss_enabled = self.is_global_router_aux_loss_enabled()
         total_base_loss = 0

@@ -84,6 +84,52 @@ class Trainer:
             dataloader_provider: Optional custom function to provide the dataloader
         """
         self.args = args
+        if args.features.dhp.enabled:
+            from mindspeed_mm.fsdp.train.dhp_text import logical_batch_size
+
+            if dataloader_provider is None:
+                raise ValueError("DHP requires a dataloader_provider that supplies a shared logical batch")
+            if args.model.model_id != "qwen3_vl" or args.model.mtp_num_layers:
+                raise ValueError("DHP training currently supports dense Qwen3-VL without MTP")
+            if args.training.train_epochs is not None:
+                raise ValueError("DHP training requires explicit train_iters")
+            accumulation_steps = args.training.gradient_accumulation_steps
+            if type(accumulation_steps) is not int or accumulation_steps < 1:
+                raise ValueError("DHP gradient_accumulation_steps must be a positive integer")
+            weight_residency = getattr(args.features.dhp, "weight_residency", "none")
+            if weight_residency not in ("none", "vision", "all"):
+                raise ValueError("DHP weight_residency must be none, vision, or all")
+            recompute_scope = getattr(args.features.dhp, "recompute_scope", "none")
+            if recompute_scope not in ("none", "vision", "llm", "all"):
+                raise ValueError("DHP recompute_scope must be none, vision, llm, or all")
+            if recompute_scope != "none":
+                if getattr(args.features, "recompute", False):
+                    raise ValueError("Set either features.recompute or features.dhp.recompute_scope, not both")
+                args.features.recompute = True
+                plan = args.features.recompute_plan
+                plan.use_reentrant = False
+                plan.op_replay_scopes = []
+                plan.apply_modules = []
+                if recompute_scope in ("vision", "all"):
+                    plan.apply_modules.append("model.visual.blocks.{*}")
+                if recompute_scope in ("llm", "all"):
+                    plan.apply_modules.append("model.language_model.layers.{*}")
+            if getattr(args.features, "recompute", False):
+                plan = args.features.recompute_plan
+                if plan.use_reentrant or plan.op_replay_scopes:
+                    raise ValueError("DHP supports non-reentrant activation checkpointing without op replay")
+            if (
+                args.features.enable_chunk_loss
+                or args.features.enable_dynamic_chunk_loss
+                or args.features.enable_activation_offload
+                or args.features.loss_cfg.router_aux_loss_coef > 0.0
+                or args.tools.metrics.token_stats
+                or args.tools.metrics.token_stats_per_rank
+                or (args.data and args.data.dataloader_param.enable_preload)
+                or args.training.val_interval > 0
+            ):
+                raise ValueError("Disable chunk loss, offload, aux loss, token metrics, preload and validation for DHP")
+            args.training.global_batch_size = logical_batch_size(args.features.dhp) * accumulation_steps
 
         self.initialize()
 

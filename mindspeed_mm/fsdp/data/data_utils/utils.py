@@ -22,8 +22,13 @@ def build_iterations(train_dl=None, val_dl=None, test_dl=None, iterator_type="cy
 
     def _cyclic_iter(dl):
         while True:
+            yielded = False
             for x in dl:
+                yielded = True
                 yield x
+            if not yielded:
+                # An empty loader or an exhausted one-shot iterator cannot start another epoch.
+                return
 
     def _get_iterator(dataloader, iter_type=iterator_type):
         """Return dataset iterator."""

@@ -305,7 +305,37 @@ class EPBalancePlanConfig(BaseArguments):
     )
 
 
+class DHPArguments(BaseArguments):
+    # None selects uniform vision groups in input order when feasible, otherwise replicated CP1.
+    fixed_vision_cp: Optional[int] = None
+    enabled: bool = False
+    # Pack independent causal sequences within a DHP microbatch before allocating ranks.
+    sequence_packing: bool = False
+    # Dynamically partition the full global batch's BFD bins into minimal balanced microbatches M.
+    dynamic_microbatches: bool = False
+    # For fixed visual CP1, compute each real video on its producer and
+    # distribute feature levels to the packed language group.
+    packed_vision_owners: bool = False
+    # Precompute per-sample mRoPE positions on the host before packing.
+    cache_rope_index: bool = True
+    # JSON fitted on this training stack; read once when the first DHP batch is prepared.
+    cost_profile_path: Optional[str] = None
+    # Logical samples in one routed microbatch. GBS also includes gradient accumulation.
+    samples_per_step: Optional[int] = None
+    tokens_per_rank: int = 4096
+    # Count optimizer steps; every microbatch in a warmup step may create groups.
+    warmup_steps: int = 3
+    # Project lm_head only on supervised positions, with one sentinel row if empty.
+    sparse_lm_head: bool = False
+    # Keep unsharded FSDP2 weights across microbatches: none, vision, or all.
+    weight_residency: str = "none"
+    # Non-reentrant activation checkpointing: none, vision, llm, or all.
+    recompute_scope: str = "none"
+
+
 class FeatureArguments(BaseArguments):
+    dhp: DHPArguments = field(default_factory=DHPArguments)
+
     swap_plan: SwapPlanConfig = field(default_factory=SwapPlanConfig)
 
     recompute_plan: RecomputePlanConfig = field(default_factory=RecomputePlanConfig)
