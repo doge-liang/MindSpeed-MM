@@ -63,6 +63,24 @@ class _ExchangeVisualRows(torch.autograd.Function):
         return _transfer(grad, plan.receive, plan.send, ctx.source_rows), None
 
 
+def _normalize_vision_levels(encoded):
+    """Normalize encoder output into ``(levels_tuple, has_deepstack)``.
+
+    Supports both Qwen3-VL-style ``((main,), deepstack_list)`` tuples and
+    single-output vision encoders returning ``main`` or ``(main,)``.
+    """
+    if (
+        isinstance(encoded, tuple)
+        and len(encoded) == 2
+        and isinstance(encoded[1], (list, tuple))
+    ):
+        main_part, deep = encoded
+        main = main_part[0] if isinstance(main_part, (list, tuple)) else main_part
+        return (main, *deep), True
+    main = encoded[0] if isinstance(encoded, (list, tuple)) else encoded
+    return (main,), False
+
+
 @dataclass(frozen=True)
 class ShardedVisionOwners:
     source_samples: tuple[int, ...]  # Unique videos staged on this rank.
@@ -74,7 +92,7 @@ class ShardedVisionOwners:
     round_real: tuple[bool, ...] = (True,)
 
     @classmethod
-    def from_plan(cls, groups, rank, lengths, patch_counts, merge_size, input_ids, video_token_id):
+    def from_plan(cls, groups, rank, lengths, patch_counts, merge_size, input_ids, video_token_id, *, row_counts=None):
         world = sum(g.cp_size for g in groups)
         pool = tuple(i for g in groups for i in g.sample_indices)
         n = len(pool)
@@ -118,7 +136,7 @@ class ShardedVisionOwners:
         source_index = {sample: i for i, sample in enumerate(source_samples)}
         round_sources = tuple(source_index[sample] for sample in wave_samples)
 
-        rows = tuple(n // merge_size**2 for n in patch_counts)
+        rows = tuple(row_counts) if row_counts is not None else tuple(n // merge_size**2 for n in patch_counts)
         needed = set(targets) | set(own_real)
         positions = {i: (input_ids[i, :lengths[i]] == video_token_id).nonzero().flatten().tolist() for i in needed}
         send = [[] for _ in range(world)]
@@ -147,12 +165,14 @@ class ShardedVisionOwners:
                    tuple(map(tuple, send)), tuple(map(tuple, receive)), round_sources, round_real)
 
     def encode(self, get_video_features, pixels, grid, context, *, grid_tuples=None):
+        has_deepstack = True
         if len(self.round_sources) == 1 and self.round_real == (True,):
             if grid_tuples is None:
-                (main,), deep = get_video_features(pixels, grid)
+                encoded = get_video_features(pixels, grid)
             else:
-                (main,), deep = get_video_features(pixels, grid, (grid_tuples[0],))
-            produced = torch.stack((main, *deep), dim=1)
+                encoded = get_video_features(pixels, grid, (grid_tuples[0],))
+            levels, has_deepstack = _normalize_vision_levels(encoded)
+            produced = torch.stack(levels, dim=1)
         else:
             source_pixels = (pixels,)
             if len(self.source_patches) > 1:
@@ -167,13 +187,16 @@ class ShardedVisionOwners:
             for src_idx, is_real in zip(self.round_sources, self.round_real, strict=True):
                 sub_grid = None if grid is None else grid[src_idx:src_idx + 1]
                 if grid_tuples is None:
-                    (main,), deep = get_video_features(source_pixels[src_idx], sub_grid)
+                    encoded = get_video_features(source_pixels[src_idx], sub_grid)
                 else:
-                    (main,), deep = get_video_features(source_pixels[src_idx], sub_grid, (grid_tuples[src_idx],))
-                stacked = torch.stack((main, *deep), dim=1)
+                    encoded = get_video_features(source_pixels[src_idx], sub_grid, (grid_tuples[src_idx],))
+                levels, has_deepstack = _normalize_vision_levels(encoded)
+                stacked = torch.stack(levels, dim=1)
                 # Keep the filler in autograd so FSDP2 visits its ViT in backward.
                 wave_outputs.append(stacked if is_real else stacked[:0])
             produced = wave_outputs[0] if len(wave_outputs) == 1 else torch.cat(wave_outputs, dim=0)
         output = _ExchangeVisualRows.apply(produced, self)
         main, *deep = output.unbind(1)
-        return main.split(self.target_rows), deep
+        if has_deepstack:
+            return main.split(self.target_rows), deep
+        return main.split(self.target_rows)

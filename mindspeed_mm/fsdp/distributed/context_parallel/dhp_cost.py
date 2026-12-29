@@ -124,8 +124,10 @@ class DHPTimeEstimator:
         for field in ("world_size", "vision_cp"):
             if field in scope and (type(scope[field]) is not int or scope[field] < 1):
                 raise ValueError(f"DHP cost profile scope requires a positive integer {field}")
-        if "input_modality" in scope and scope["input_modality"] not in ("text", "video"):
-            raise ValueError("DHP cost profile input_modality must be text or video")
+        if "input_modality" in scope and scope["input_modality"] not in ("text", "video", "image", "multimodal"):
+            raise ValueError("DHP cost profile input_modality must be text, video, image, or multimodal")
+        if "model_id" in scope and (not isinstance(scope["model_id"], str) or not scope["model_id"].strip()):
+            raise ValueError("DHP cost profile model_id must be a non-empty string")
         if "vision_trainable" in scope and type(scope["vision_trainable"]) is not bool:
             raise ValueError("DHP cost profile vision_trainable must be boolean")
 
@@ -147,9 +149,20 @@ class DHPTimeEstimator:
                 min_degree = degree
         return cls(costs, dict(scope))
 
-    def check_scope(self, world_size: int, vision_cp: int | None, vision_trainable: bool | None):
+    def check_scope(
+        self,
+        world_size: int,
+        vision_cp: int | None,
+        vision_trainable: bool | None,
+        *,
+        model_id: str | None = None,
+        input_modality: str | None = None,
+    ):
         """Compare scope supplied with the profile to the actual microbatch."""
-        actual = {"world_size": world_size, "input_modality": "text" if vision_cp is None else "video"}
+        modality = ("text" if vision_cp is None else "video") if input_modality is None else input_modality
+        actual = {"world_size": world_size, "input_modality": modality}
+        if model_id is not None:
+            actual["model_id"] = model_id
         if vision_cp is not None:
             actual.update(vision_cp=vision_cp, vision_trainable=vision_trainable)
         for field, value in actual.items():

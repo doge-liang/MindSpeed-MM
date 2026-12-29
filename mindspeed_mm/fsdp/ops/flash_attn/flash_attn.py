@@ -566,9 +566,22 @@ def flash_attention_forward(
     if is_causal is None:
         is_causal = module.is_causal
 
+    dhp_auto_bnsd = kwargs.pop("dhp_auto_bnsd", False)
     if dhp_segment_lengths is not None and dhp_context is None:
         raise ValueError("Packed DHP segments require an explicit DHP context")
     if dhp_context is not None:
+        if (
+            dhp_auto_bnsd
+            and input_layout.upper() == "1NTD"
+            and not ring_in_bnsd
+            and cu_seq_lens_q is None
+            and cu_seq_lens_k is None
+            and seq_split_lens is None
+        ):
+            input_layout = "BNSD"
+            ring_in_bnsd = True
+            if total_seq_len is None:
+                total_seq_len = seq_len * dhp_context.size
         if not (
             is_causal and ring_in_bnsd and input_layout.upper() == "BNSD"
             and attention_mask is None

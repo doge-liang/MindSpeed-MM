@@ -51,6 +51,12 @@ from mindspeed_mm.fsdp.distributed.context_parallel.communication import (
     packed_data_split_forward_gather_backward_with_cp,
     split_forward_gather_backward_with_cp,
 )
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_model_utils import (
+    build_packed_mrope_positions,
+    prepare_dhp_decoder_inputs,
+)
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_runtime import DHPContext
+from mindspeed_mm.fsdp.distributed.context_parallel.fixed_vision import apply_cp1_leader_vjp
 from mindspeed_mm.fsdp.distributed.context_parallel.utils import cal_split_sizes_multi
 
 if IS_NPU_AVAILABLE:
@@ -359,6 +365,7 @@ class Glm4vFusedMoeTextModel(Glm4vMoeTextModel):
         inputs_embeds: Optional[torch.FloatTensor] = None,
         use_cache: Optional[bool] = None,
         cache_position: Optional[torch.LongTensor] = None,
+        dhp_context: Optional[DHPContext] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Union[tuple, BaseModelOutputWithPast]:
         if (input_ids is None) ^ (inputs_embeds is not None):
@@ -370,7 +377,10 @@ class Glm4vFusedMoeTextModel(Glm4vMoeTextModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if cache_position is None:
+        segments = kwargs.get("dhp_segment_lengths")
+        if cache_position is None and segments is not None:
+            cache_position = torch.cat([torch.arange(size, device=inputs_embeds.device) for size in segments])
+        elif cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
@@ -382,20 +392,44 @@ class Glm4vFusedMoeTextModel(Glm4vMoeTextModel):
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
         text_position_ids = position_ids[0]
 
-        causal_mask = create_causal_mask(
-            config=self.config,
-            input_embeds=inputs_embeds,
-            attention_mask=attention_mask,
-            cache_position=cache_position,
-            past_key_values=past_key_values,
-            position_ids=text_position_ids,
-        )
+        if dhp_context is not None:
+            state = prepare_dhp_decoder_inputs(
+                self,
+                inputs_embeds,
+                attention_mask,
+                position_ids,
+                text_position_ids,
+                cache_position,
+                dhp_context,
+                segments=segments,
+                validated_mask=kwargs.pop("dhp_validated_attention_mask", False),
+                use_cache=use_cache,
+                past_key_values=past_key_values,
+                use_packing="cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None,
+                model_name="GLM-4.5V",
+            )
+            causal_mask = None
+            inputs_embeds = state.inputs_embeds
+            position_ids = state.position_ids
+            text_position_ids = state.text_position_ids
+            cache_position = state.cache_position
+            kwargs["dhp_context"] = dhp_context
+            kwargs["dhp_auto_bnsd"] = True
+        else:
+            causal_mask = create_causal_mask(
+                config=self.config,
+                input_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache_position=cache_position,
+                past_key_values=past_key_values,
+                position_ids=text_position_ids,
+            )
 
-        ps = get_parallel_state()
-        if self.training and ps.is_cp_enable():
-            position_ids = split_forward_gather_backward_with_cp(position_ids, dim=2)
-            text_position_ids = split_forward_gather_backward_with_cp(text_position_ids, dim=1)
-            inputs_embeds = split_forward_gather_backward_with_cp(inputs_embeds, dim=1)
+            ps = get_parallel_state()
+            if self.training and ps.is_cp_enable():
+                position_ids = split_forward_gather_backward_with_cp(position_ids, dim=2)
+                text_position_ids = split_forward_gather_backward_with_cp(text_position_ids, dim=1)
+                inputs_embeds = split_forward_gather_backward_with_cp(inputs_embeds, dim=1)
 
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
@@ -469,8 +503,82 @@ class Glm4vMoeFSDPForConditionalGeneration(Glm4vMoeForConditionalGeneration):
         video_grid_thw: Optional[torch.LongTensor] = None,
         cache_position: Optional[torch.LongTensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        dhp_context: Optional[DHPContext] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, Glm4vMoeCausalLMOutputWithPast]:
+        if dhp_context is not None:
+            if getattr(self, "enable_chunk_loss", False) or getattr(self, "enable_dynamic_chunk_loss", False):
+                raise ValueError("GLM-4.5V DHP requires chunk loss to be disabled.")
+            if labels is not None:
+                raise ValueError("GLM-4.5V DHP labels must be handled by the training step.")
+            owners = kwargs.pop("dhp_vision_owners", None)
+            source_grid = kwargs.pop("dhp_source_grid_thw", None)
+            kwargs.pop("dhp_replicated_vision", None)
+            kwargs.pop("dhp_vision_transfer", None)
+            kwargs.pop("dhp_visual_positions", None)
+            kwargs.pop("dhp_video_grid_tuples", None)
+            kwargs.pop("dhp_source_grid_tuples", None)
+
+            if inputs_embeds is None:
+                inputs_embeds = self.model.get_input_embeddings()(input_ids)
+            if pixel_values is not None:
+                if owners is not None:
+                    image_embeds = owners.encode(
+                        lambda px, g: self.model.get_image_features(px, g),
+                        pixel_values,
+                        source_grid if source_grid is not None else image_grid_thw,
+                        dhp_context,
+                    )
+                else:
+                    image_embeds = self.model.get_image_features(pixel_values, image_grid_thw)
+                    if dhp_context.size > 1:
+                        image_embeds, _ = apply_cp1_leader_vjp(dhp_context, image_embeds, [])
+                image_embeds = torch.cat(image_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
+                image_mask, _ = self.model.get_placeholder_mask(input_ids, inputs_embeds, image_features=image_embeds)
+                inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
+
+            segments = kwargs.get("dhp_segment_lengths")
+            if position_ids is None:
+                if segments is not None:
+                    position_ids = build_packed_mrope_positions(
+                        self.model.get_rope_index,
+                        input_ids,
+                        attention_mask,
+                        video_grid_thw=video_grid_thw,
+                        segments=segments,
+                        image_grid_thw=image_grid_thw,
+                    )
+                else:
+                    position_ids, _ = self.model.get_rope_index(
+                        input_ids,
+                        image_grid_thw=image_grid_thw,
+                        video_grid_thw=video_grid_thw,
+                        attention_mask=attention_mask,
+                    )
+                self.model.rope_deltas = None
+
+            outputs = self.model.language_model(
+                input_ids=None,
+                position_ids=position_ids,
+                attention_mask=attention_mask,
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                cache_position=cache_position,
+                dhp_context=dhp_context,
+                **kwargs,
+            )
+            hidden_states = outputs[0]
+            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            logits = self.lm_head(hidden_states[:, slice_indices, :])
+            return Glm4vMoeCausalLMOutputWithPast(
+                loss=None,
+                logits=logits,
+                past_key_values=outputs.past_key_values,
+                hidden_states=outputs.hidden_states,
+                attentions=outputs.attentions,
+                rope_deltas=None,
+            )
+
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,

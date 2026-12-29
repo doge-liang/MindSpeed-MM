@@ -421,7 +421,7 @@ def plan_dhp_step(
     packed_ring: bool = True,
     cp1_advantage_ratio: float = 1.0,
 ) -> tuple[DHPPlan, ...]:
-    """Paper Fig. 3 dynamic micro-batch planner: GBS BFD -> minimal balanced M -> per-microbatch 2D DP."""
+    """dynamic micro-batch planner: GBS BFD -> minimal balanced M -> per-microbatch 2D DP."""
     lengths = tuple(sample_lengths)
     if not lengths or any(not _positive_int(length) for length in lengths):
         raise ValueError("sample_lengths must contain positive integers.")

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Text and video-caption routing on a fixed FSDP2 mesh."""
+"""Model-agnostic sequence and multimodal routing on a fixed FSDP2 mesh."""
 
 from __future__ import annotations
 
@@ -26,11 +26,25 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from mindspeed_mm.fsdp.distributed.context_parallel.dhp_cost import DHPTimeEstimator, qwen_video_mask_factor
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_adapter import (
+    DHPModelAdapter,
+    DHPVisionMetadata,
+    compute_qwen3vl_video_rope_index,
+    resolve_dhp_adapter,
+)
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_cost import DHPTimeEstimator
 from mindspeed_mm.fsdp.distributed.context_parallel.dhp_planner import aligned_ring_length, plan_dhp_batch, plan_dhp_step
 from mindspeed_mm.fsdp.distributed.context_parallel.dhp_runtime import DHPContext, DHPGroupRegistry, packed_zigzag_indices
 from mindspeed_mm.fsdp.distributed.context_parallel.dhp_vision_shards import ShardedVisionOwners
 from mindspeed_mm.fsdp.distributed.context_parallel.fixed_vision import VisionTransfer
+
+__all__ = [
+    "IGNORE_LABEL",
+    "DHPTextBatch",
+    "DHPTextRouter",
+    "compute_qwen3vl_video_rope_index",
+    "logical_batch_size",
+]
 
 IGNORE_LABEL = -100
 # Require multi-CP layouts to beat balanced zero-comm <1xN> by at least 20% in the
@@ -61,6 +75,7 @@ class DHPTextBatch:
     visual_positions: torch.Tensor | None = None
     video_grid_tuples: tuple[tuple[int, int, int], ...] | None = None
     source_grid_tuples: tuple[tuple[int, int, int], ...] | None = None
+    modality_inputs: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -68,62 +83,7 @@ class _DHPSourceBatch:
     batch: dict
     lengths: tuple[int, ...]
     mask: torch.Tensor
-    video_offsets: tuple[int, ...]
-    vision_cp: int | None
-    video_samples: tuple[_CachedVideoSample, ...]
-
-
-@dataclass(frozen=True)
-class _CachedVideoSample:
-    grid: tuple[int, int, int]
-    mask_factor: float
-    visual_positions_1d: torch.Tensor
-    rope_3xL: torch.Tensor
-
-
-def compute_qwen3vl_video_rope_index(
-    input_ids_1d: torch.Tensor,
-    length: int,
-    grid_thw: tuple[int, int, int] | None,
-    model_config,
-    *,
-    padded_length: int | None = None,
-    video_starts: tuple[int, ...] | None = None,
-) -> torch.Tensor:
-    """Build CPU mRoPE positions for a right-padded text or validated video sample."""
-    dtype = input_ids_1d.dtype
-    positions = torch.ones((3, length if padded_length is None else padded_length), dtype=dtype)
-    if grid_thw is None:
-        positions[:, :length] = torch.arange(length, dtype=dtype)
-        return positions
-
-    t, h, w = grid_thw
-    merge = model_config.vision_config.spatial_merge_size
-    llm_h, llm_w = h // merge, w // merge
-    frame_tokens = llm_h * llm_w
-    if video_starts is None:
-        video_positions = (input_ids_1d[:length] == model_config.video_token_id).nonzero().flatten()
-        frame_starts = video_positions[::frame_tokens].tolist()
-    else:
-        frame_starts = [start + 1 for start in video_starts]
-    if len(frame_starts) != t:
-        raise ValueError("DHP video placeholders do not match the sample's video grid")
-
-    h_index = torch.arange(llm_h, dtype=dtype)[:, None].expand(llm_h, llm_w).flatten()
-    w_index = torch.arange(llm_w, dtype=dtype)[None, :].expand(llm_h, llm_w).flatten()
-    frame_base = torch.stack((torch.zeros(frame_tokens, dtype=dtype), h_index, w_index))
-    frame_extent = max(llm_h, llm_w)
-    st = st_idx = 0
-    for ed in frame_starts:
-        text_len = ed - st
-        if text_len > 0:
-            positions[:, st:ed] = torch.arange(text_len, dtype=dtype) + st_idx
-        positions[:, ed:ed + frame_tokens] = frame_base + (text_len + st_idx)
-        st_idx += text_len + frame_extent
-        st = ed + frame_tokens
-    if st < length:
-        positions[:, st:length] = torch.arange(length - st, dtype=dtype) + st_idx
-    return positions
+    vision: DHPVisionMetadata | None
 
 
 def logical_batch_size(config) -> int:
@@ -140,7 +100,15 @@ def logical_batch_size(config) -> int:
 class DHPTextRouter:
     """Route a replicated logical pool to disjoint language groups on the fixed mesh."""
 
-    def __init__(self, config, model_config=None, *, vision_trainable=None):
+    def __init__(
+        self,
+        config,
+        model_config=None,
+        *,
+        vision_trainable=None,
+        model_id: str | None = None,
+        adapter: DHPModelAdapter | None = None,
+    ):
         self.sample_count = logical_batch_size(config)
         self.sequence_packing = getattr(config, "sequence_packing", False)
         self.dynamic_microbatches = bool(getattr(config, "dynamic_microbatches", False))
@@ -151,6 +119,8 @@ class DHPTextRouter:
         self.packed_vision_owners = getattr(config, "packed_vision_owners", False)
         self.cache_rope_index = bool(getattr(config, "cache_rope_index", True))
         self.model_config = model_config
+        self.model_id = model_id
+        self.adapter = adapter if adapter is not None else resolve_dhp_adapter(model_id, model_config)
         self.vision_trainable = vision_trainable
         self.cost_profile_path = getattr(config, "cost_profile_path", None)
         self.time_estimator = None
@@ -170,8 +140,8 @@ class DHPTextRouter:
         if not self.sequence_packing and self.sample_count > self.world_size:
             raise ValueError("DHP samples_per_step cannot exceed the number of ranks in single-sequence mode")
         if self.fixed_vision_cp is not None and (
-            type(self.fixed_vision_cp) is not int or
-            (self.fixed_vision_cp != 1 and self.fixed_vision_cp * self.sample_count != self.world_size)
+            type(self.fixed_vision_cp) is not int
+            or (self.fixed_vision_cp != 1 and self.fixed_vision_cp * self.sample_count != self.world_size)
         ):
             raise ValueError("fixed_vision_cp must be 1 or use exactly one fixed vision group per input row")
         self.groups = DHPGroupRegistry()
@@ -187,84 +157,10 @@ class DHPTextRouter:
         self.time_estimator = DHPTimeEstimator.from_profile(profile)
         self._profile_digest = hashlib.sha256(json.dumps(profile, sort_keys=True).encode()).digest()
 
-    def _video_offsets(self, batch, lengths):
-        """Map each logical row to one video's patches, before sorting by sequence length."""
-        pixels = batch.get("pixel_values_videos")
-        loader = batch.get("video_pixel_loader")
-        grid = batch.get("video_grid_thw")
-        cfg = self.model_config
-        if pixels is not None and loader is not None:
-            raise ValueError("Supply either pixel_values_videos or video_pixel_loader, not both")
-        if loader is not None and not callable(loader):
-            raise ValueError("DHP video_pixel_loader must be callable")
-        if pixels is None and loader is None and grid is None:
-            if cfg is not None and hasattr(cfg, "video_token_id"):
-                for row, length in zip(batch["input_ids"], lengths):
-                    ids = row[:length]
-                    if ((ids == cfg.video_token_id) | (ids == cfg.image_token_id)).any().item():
-                        raise ValueError("DHP visual placeholders require a matching video payload")
-            return (), None, ()
-        if (pixels is None and loader is None) or grid is None or cfg is None:
-            raise ValueError("DHP video routing requires pixel_values_videos (or video_pixel_loader), video_grid_thw and the model config")
-        if grid.dtype not in (torch.int32, torch.int64) or grid.shape != (len(lengths), 3):
-            raise ValueError("DHP video batches require one integer video_grid_thw row per input sample")
-        vision = cfg.vision_config
-        patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size ** 2
-        if pixels is not None and (pixels.ndim != 2 or pixels.shape[1] != patch_dim or not pixels.is_floating_point()):
-            raise ValueError(f"DHP video patches must have floating shape [total_patches, {patch_dim}]")
-        vision_cp = self.fixed_vision_cp
-        if vision_cp is None:
-            if self.dynamic_microbatches:
-                vision_cp = 1
-            else:
-                vision_cp = self.world_size // len(lengths) if self.world_size % len(lengths) == 0 else 1
-        offsets = [0]
-        merge = vision.spatial_merge_size
-        video_samples = []
-        for row, length, grid_values in zip(batch["input_ids"], lengths, grid.tolist(), strict=True):
-            grid_tuple = tuple(grid_values)
-            t, h, w = grid_tuple
-            if min(t, h, w) <= 0 or h % merge or w % merge:
-                raise ValueError("Invalid DHP video_grid_thw for the model's spatial merge size")
-            if h * w < vision_cp:
-                if self.fixed_vision_cp is not None:
-                    raise ValueError(f"Video segment has {h * w} spatial patches for fixed_vision_cp={vision_cp}; "
-                                     "spatial Ring TND needs a nonempty segment on every rank. Use CP1 or auto.")
-                # Every rank sees the whole pool before group creation. Choose one
-                # uniform fallback for this microbatch, keeping the FSDP call order.
-                vision_cp = 1
-            ids = row[:length]
-            starts = (ids == cfg.vision_start_token_id).nonzero().flatten()
-            ends = (ids == cfg.vision_end_token_id).nonzero().flatten()
-            positions = (ids == cfg.video_token_id).nonzero().flatten()
-            frame_tokens = (h // merge) * (w // merge)
-            # Qwen3-VL gives each temporal grid slice its own start/end pair,
-            # with text timestamps between slices of the same video.
-            if (starts.numel() != t or positions.numel() != t * frame_tokens
-                    or not torch.equal(ends, starts + frame_tokens + 1)
-                    or (ids == cfg.image_token_id).any().item()):
-                raise ValueError("DHP video placeholders do not match the sample's video grid")
-            frame_positions = starts[:, None] + torch.arange(1, frame_tokens + 1, device=ids.device)
-            if not torch.equal(positions, frame_positions.flatten()):
-                raise ValueError("DHP video placeholders must be contiguous within each temporal grid slice")
-            patch_count = t * h * w
-            offsets.append(offsets[-1] + patch_count)
-            if self.cache_rope_index:
-                rope = compute_qwen3vl_video_rope_index(ids, length, grid_tuple, cfg,
-                                                       video_starts=tuple(starts.tolist()))
-                video_samples.append(_CachedVideoSample(grid_tuple, qwen_video_mask_factor(length, grid_tuple),
-                                                       positions, rope))
-        if pixels is not None and offsets[-1] != pixels.shape[0]:
-            raise ValueError("DHP video patch count does not match video_grid_thw")
-        return tuple(offsets), vision_cp, tuple(video_samples)
-
     def _validate_batch(self, batch: dict, expected_samples: int | None = None) -> _DHPSourceBatch:
         expected = self.sample_count if expected_samples is None else expected_samples
         required = {"input_ids", "labels", "sample_ids"}
-        allowed_optional = {
-            "attention_mask", "pixel_values_videos", "video_grid_thw",
-            "video_pixel_loader", "video_pixel_digests",
-        }
+        allowed_optional = {"attention_mask"} | set(self.adapter.extra_batch_keys())
         unsupported = set(batch) - required - allowed_optional
         if unsupported or not required.issubset(batch):
             raise ValueError(f"DHP batch requires {sorted(required)}; unexpected={sorted(unsupported)}")
@@ -292,50 +188,55 @@ class DHPTextRouter:
         lengths = tuple(mask.sum(dim=1).cpu().tolist())
         if min(lengths) < 1:
             raise ValueError("DHP input rows must each have at least one real token")
-        video_offsets, vision_cp, video_samples = self._video_offsets(batch, lengths)
-        return _DHPSourceBatch(batch, lengths, mask, video_offsets, vision_cp, video_samples)
+
+        vision_meta = self.adapter.inspect_vision(
+            batch,
+            lengths,
+            self.model_config,
+            world_size=self.world_size,
+            fixed_vision_cp=self.fixed_vision_cp,
+            dynamic_microbatches=self.dynamic_microbatches,
+            cache_rope_index=self.cache_rope_index,
+        )
+        return _DHPSourceBatch(batch, lengths, mask, vision_meta)
 
     def _batch_fingerprint(self, source: _DHPSourceBatch, plans: tuple) -> bytes:
         batch = source.batch
         fingerprint = hashlib.sha256(self._profile_digest)
-        fingerprint.update(repr((self.fixed_vision_cp, self.sequence_packing, self.dynamic_microbatches,
-                                 self.packed_vision_owners, self.cache_rope_index,
-                                 self.sparse_lm_head, self.weight_residency)).encode())
+        fingerprint.update(repr((
+            self.adapter.name, self.fixed_vision_cp, self.sequence_packing, self.dynamic_microbatches,
+            self.packed_vision_owners, self.cache_rope_index, self.sparse_lm_head, self.weight_residency,
+        )).encode())
         fingerprint.update(repr(tuple(
             tuple((group.sample_indices, group.cp_size) for group in plan.groups) for plan in plans
         )).encode())
-        tensors = [batch["sample_ids"], batch["input_ids"], batch["labels"], source.mask]
-        if source.video_offsets:
-            tensors.append(batch["video_grid_thw"])
-            if batch.get("pixel_values_videos") is not None:
-                tensors.append(batch["pixel_values_videos"])
-        for tensor in tensors:
+        for tensor in (batch["sample_ids"], batch["input_ids"], batch["labels"], source.mask):
             fingerprint.update(str((tensor.dtype, tuple(tensor.shape))).encode())
             # Hash the host buffer directly, including bf16 storage, without a second pixel-sized bytes allocation.
             fingerprint.update(tensor.detach().cpu().contiguous().view(torch.uint8).numpy())
-        digests = batch.get("video_pixel_digests")
-        if digests is not None:
-            fingerprint.update(repr(tuple(digests)).encode())
+        self.adapter.fingerprint_modality(fingerprint, batch, source.vision)
         return fingerprint.digest()
 
     def _prepare_source(self, batch: dict, expected_samples: int | None = None):
-        # Route video pools on the host. Only stage this rank's patches for the current forward.
-        if batch.get("pixel_values_videos") is not None or batch.get("video_pixel_loader") is not None:
-            batch = {key: value.detach().cpu() if isinstance(value, torch.Tensor) else value
-                     for key, value in batch.items()}
+        # Route multimodal pools on the host so each rank only stages its own patches.
+        if self.adapter.requires_host_staging(batch):
+            batch = {
+                key: value.detach().cpu() if isinstance(value, torch.Tensor) else value
+                for key, value in batch.items()
+            }
         source = self._validate_batch(batch, expected_samples=expected_samples)
         if self.time_estimator is None:
             self._load_cost_profile()
-        self.time_estimator.check_scope(self.world_size, source.vision_cp, self.vision_trainable)
-        lengths = source.lengths
-        mask_factors = None
-        if source.video_samples:
-            mask_factors = tuple(sample.mask_factor for sample in source.video_samples)
-        elif source.video_offsets:
-            mask_factors = tuple(
-                qwen_video_mask_factor(length, grid)
-                for length, grid in zip(lengths, batch["video_grid_thw"].tolist(), strict=True)
-            )
+        vision_cp = None if source.vision is None else source.vision.vision_cp
+        modality = "text" if source.vision is None else source.vision.modality
+        self.time_estimator.check_scope(
+            self.world_size,
+            vision_cp,
+            self.vision_trainable,
+            model_id=self.model_id,
+            input_modality=modality,
+        )
+        mask_factors = None if source.vision is None else source.vision.mask_factors
         return source, mask_factors
 
     def _cp1_advantage_ratio(self) -> float:
@@ -365,7 +266,7 @@ class DHPTextRouter:
         max_len = max(b["input_ids"].shape[1] for b in raw_batches)
         ids_list, labels_list, masks_list, sample_ids_list = [], [], [], []
         for b in raw_batches:
-            rows, width = b["input_ids"].shape
+            _, width = b["input_ids"].shape
             pad = max_len - width
             m = b.get("attention_mask")
             if m is None:
@@ -385,38 +286,7 @@ class DHPTextRouter:
             "attention_mask": torch.cat(masks_list, dim=0),
             "sample_ids": torch.cat(sample_ids_list, dim=0),
         }
-        has_grid = [b.get("video_grid_thw") is not None for b in raw_batches]
-        if any(has_grid):
-            if not all(has_grid):
-                raise ValueError("Cannot mix video and text-only chunks within one dynamic DHP step")
-            merged["video_grid_thw"] = torch.cat([b["video_grid_thw"] for b in raw_batches], dim=0)
-        has_pixels = [b.get("pixel_values_videos") is not None for b in raw_batches]
-        has_loader = [b.get("video_pixel_loader") is not None for b in raw_batches]
-        if any(has_pixels):
-            if not all(has_pixels) or any(has_loader):
-                raise ValueError("All chunks in a dynamic DHP step must use the same video payload mode")
-            merged["pixel_values_videos"] = torch.cat([b["pixel_values_videos"] for b in raw_batches], dim=0)
-        elif any(has_loader):
-            if not all(has_loader):
-                raise ValueError("All chunks in a dynamic DHP step must supply video_pixel_loader")
-            chunk_sizes = [b["input_ids"].shape[0] for b in raw_batches]
-            chunk_starts = tuple(itertools.accumulate(chunk_sizes, initial=0))
-            loaders = tuple(b["video_pixel_loader"] for b in raw_batches)
-
-            def merged_loader(indices: tuple[int, ...]) -> torch.Tensor:
-                parts = []
-                for idx in indices:
-                    c = next(i for i, stop in enumerate(chunk_starts[1:]) if idx < stop)
-                    parts.append(loaders[c]((idx - chunk_starts[c],)))
-                return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
-
-            merged["video_pixel_loader"] = merged_loader
-        has_digests = [b.get("video_pixel_digests") is not None for b in raw_batches]
-        if any(has_digests):
-            if not all(has_digests):
-                raise ValueError("All chunks in a dynamic DHP step must match on video_pixel_digests")
-            merged["video_pixel_digests"] = tuple(d for b in raw_batches for d in b["video_pixel_digests"])
-        return merged
+        return self.adapter.merge_modality_chunks(raw_batches, merged)
 
     def _prepare_dynamic(self, raw_batches: list[dict], expected_samples: int):
         full_batch = self._merge_raw_batches(raw_batches)
@@ -438,9 +308,10 @@ class DHPTextRouter:
             batches.append(self._route_host(plan, source, shifted, mb_valid))
         return batches, self._batch_fingerprint(source, plans)
 
-    def _route_host(self, plan, source, shifted, valid_tokens) -> DHPTextBatch:
+    def _route_host(self, plan, source: _DHPSourceBatch, shifted, valid_tokens) -> DHPTextBatch:
         batch = source.batch
-        lengths, video_offsets, vision_cp = source.lengths, source.video_offsets, source.vision_cp
+        lengths = source.lengths
+        vision = source.vision
         input_ids = batch["input_ids"]
         layout = tuple(group.cp_size for group in plan.groups)
         starts = tuple(itertools.accumulate(layout, initial=0))
@@ -451,7 +322,7 @@ class DHPTextRouter:
         padded = tuple(aligned_ring_length(lengths[i], context.size) for i in samples)
         local_input = input_ids.new_zeros((1, sum(padded)))
         targets = torch.full_like(local_input, IGNORE_LABEL)
-        mask = torch.zeros_like(local_input, dtype=torch.bool) if video_offsets or len(samples) > 1 else None
+        mask = torch.zeros_like(local_input, dtype=torch.bool) if vision is not None or len(samples) > 1 else None
         offset = 0
         for sample, aligned in zip(samples, padded, strict=True):
             size = lengths[sample]
@@ -465,90 +336,100 @@ class DHPTextRouter:
         if context.size > 1:
             indices = packed_zigzag_indices(padded, context, device=input_ids.device)
             local_labels = targets.index_select(1, indices)
-        rope, visual_positions = self._packed_rope(source, samples, padded, context.size)
+
+        rope, visual_positions = self.adapter.build_packed_position_ids(
+            input_ids,
+            lengths,
+            samples,
+            padded,
+            context.size,
+            vision,
+            self.model_config,
+            cache_rope_index=self.cache_rope_index,
+        )
         segment_lengths = padded if len(samples) > 1 else None
 
-        if not video_offsets:
-            return DHPTextBatch(local_input, local_labels, context, valid_tokens, layout, attention_mask=mask,
-                                segment_lengths=segment_lengths, sample_indices=samples, position_ids=rope)
-        # Pure CP1 layouts encode all local videos in a single ViT call.
-        # Copy only the selected patches to avoid retaining the full pool across microbatches.
+        if vision is None:
+            return DHPTextBatch(
+                local_input,
+                local_labels,
+                context,
+                valid_tokens,
+                layout,
+                attention_mask=mask,
+                segment_lengths=segment_lengths,
+                sample_indices=samples,
+                position_ids=rope,
+            )
+
+        vision_cp = vision.vision_cp
         source_samples = samples
         transfer = None
         owners = None
-        source_grid = None
         if vision_cp > 1:
             source_sample, source_rank = divmod(self.rank, vision_cp)
             source_start = source_sample * vision_cp
             vision_context = DHPContext(None, tuple(range(source_start, source_start + vision_cp)), source_rank)
             source_samples = (source_sample,)
-            merge = self.model_config.vision_config.spatial_merge_size
-            rows = [(b - a) // (merge * merge) for a, b in zip(video_offsets, video_offsets[1:])]
-            transfer = VisionTransfer.from_plan(vision_context, context, plan.groups, rows, source_sample, samples)
-            source_grid = batch["video_grid_thw"][source_sample:source_sample + 1].clone()
-        elif (self.packed_vision_owners and self.sequence_packing and vision_cp == 1
-              and (self.fixed_vision_cp == 1 or self.dynamic_microbatches)
-              and any(size > 1 for size in layout)):
-            patch_counts = tuple(b - a for a, b in zip(video_offsets, video_offsets[1:]))
-            merge_size = self.model_config.vision_config.spatial_merge_size
-            owners = ShardedVisionOwners.from_plan(plan.groups, self.rank, lengths, patch_counts,
-                                                   merge_size, input_ids, self.model_config.video_token_id)
+            transfer = VisionTransfer.from_plan(
+                vision_context,
+                context,
+                plan.groups,
+                list(vision.merged_token_counts),
+                source_sample,
+                samples,
+            )
+        elif (
+            self.packed_vision_owners
+            and self.sequence_packing
+            and vision_cp == 1
+            and (self.fixed_vision_cp == 1 or self.dynamic_microbatches)
+            and any(size > 1 for size in layout)
+        ):
+            offsets = vision.patch_offsets
+            patch_counts = tuple(b - a for a, b in zip(offsets, offsets[1:]))
+            owners = ShardedVisionOwners.from_plan(
+                plan.groups,
+                self.rank,
+                lengths,
+                patch_counts,
+                vision.spatial_merge_size,
+                input_ids,
+                vision.visual_token_id,
+                row_counts=vision.merged_token_counts,
+            )
             if owners is not None:
                 source_samples = owners.source_samples
-                source_grid = batch["video_grid_thw"][list(source_samples)]
-        loader = batch.get("video_pixel_loader")
-        if loader is not None:
-            pixels = loader(tuple(source_samples))
-            if not isinstance(pixels, torch.Tensor):
-                raise ValueError("DHP video_pixel_loader must return a torch.Tensor")
-            pixels = pixels.detach().cpu()
-            vision = self.model_config.vision_config
-            patch_dim = vision.in_channels * vision.temporal_patch_size * vision.patch_size ** 2
-            expected_rows = sum(video_offsets[i + 1] - video_offsets[i] for i in source_samples)
-            if pixels.ndim != 2 or pixels.shape != (expected_rows, patch_dim) or not pixels.is_floating_point():
-                raise ValueError(
-                    f"DHP video_pixel_loader returned shape {tuple(pixels.shape)} dtype {pixels.dtype}, "
-                    f"expected floating [{expected_rows}, {patch_dim}]"
-                )
-        else:
-            patches = batch["pixel_values_videos"]
-            pixels = torch.cat([patches[video_offsets[i]:video_offsets[i + 1]] for i in source_samples])
-        grid = batch["video_grid_thw"][list(samples)]
-        video_grid_tuples = (tuple(source.video_samples[i].grid for i in samples) if source.video_samples
-                             else tuple(map(tuple, grid.tolist())))
-        source_grid_tuples = None
-        if source_grid is not None:
-            source_grid_tuples = (tuple(source.video_samples[i].grid for i in source_samples) if source.video_samples
-                                  else tuple(map(tuple, source_grid.tolist())))
-        return DHPTextBatch(local_input, local_labels, context, valid_tokens, layout, pixels, grid, mask,
-                            source_grid=source_grid, vision_transfer=transfer,
-                            replicated_vision=vision_cp == 1 and owners is None, segment_lengths=segment_lengths,
-                            sample_indices=samples, vision_owners=owners,
-                            position_ids=rope, visual_positions=visual_positions,
-                            video_grid_tuples=video_grid_tuples, source_grid_tuples=source_grid_tuples)
 
-    def _packed_rope(self, source, samples, padded, cp_size):
-        if not self.cache_rope_index or self.model_config is None:
-            return None, None
-        ids = source.batch["input_ids"]
-        positions = torch.ones((3, 1, sum(padded)), dtype=ids.dtype)
-        visual = []
-        offset = 0
-        for row, width in zip(samples, padded, strict=True):
-            length = source.lengths[row]
-            if source.video_samples:
-                sample = source.video_samples[row]
-                rope = sample.rope_3xL
-                if cp_size == 1:
-                    visual.append(sample.visual_positions_1d + offset if offset else sample.visual_positions_1d)
-            else:
-                rope = compute_qwen3vl_video_rope_index(ids[row], length, None, self.model_config)
-            positions[:, 0, offset:offset + length] = rope
-            offset += width
-        visual_positions = None
-        if visual:
-            visual_positions = visual[0] if len(visual) == 1 else torch.cat(visual)
-        return positions, visual_positions
+        payload = self.adapter.slice_vision_payload(
+            batch,
+            vision,
+            source_samples,
+            samples,
+            self.model_config,
+            include_source_grid=(transfer is not None or owners is not None),
+        )
+        return DHPTextBatch(
+            local_input,
+            local_labels,
+            context,
+            valid_tokens,
+            layout,
+            pixel_values_videos=payload.get("pixel_values_videos"),
+            video_grid_thw=payload.get("video_grid_thw"),
+            attention_mask=mask,
+            source_grid=payload.get("source_grid"),
+            vision_transfer=transfer,
+            replicated_vision=vision_cp == 1 and owners is None,
+            segment_lengths=segment_lengths,
+            sample_indices=samples,
+            vision_owners=owners,
+            position_ids=rope,
+            visual_positions=visual_positions,
+            video_grid_tuples=payload.get("video_grid_tuples"),
+            source_grid_tuples=payload.get("source_grid_tuples"),
+            modality_inputs=payload.get("modality_inputs"),
+        )
 
     def prepare(self, batch: dict) -> DHPTextBatch:
         """Route one batch as a complete optimizer step."""

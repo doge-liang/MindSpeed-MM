@@ -47,12 +47,16 @@ from mindspeed_mm.fsdp.utils.device import prime_cpu_affinity_binding
 logger = logging.getLogger(__name__)
 
 
-def _dhp_residency_modules(model, mode: str) -> tuple[torch.nn.Module, ...]:
+def _dhp_residency_modules(model, mode: str, adapter=None) -> tuple[torch.nn.Module, ...]:
     if mode == "none":
         return ()
     if mode == "vision":
         unwrapped = getattr(model, "module", model)
-        root = getattr(getattr(unwrapped, "model", None), "visual", None)
+        root = (
+            adapter.vision_module(unwrapped)
+            if adapter is not None
+            else getattr(getattr(unwrapped, "model", None), "visual", None)
+        )
         if root is None:
             return ()
     elif mode == "all":
@@ -123,6 +127,7 @@ class TrainEngine:
         self.token_counter = TokenCounter()
         self.dhp_router = None
         if args.features.dhp.enabled:
+            from mindspeed_mm.fsdp.distributed.context_parallel.dhp_adapter import resolve_dhp_adapter
             from mindspeed_mm.fsdp.train.dhp_text import DHPTextRouter
 
             ps = get_parallel_state()
@@ -138,13 +143,17 @@ class TrainEngine:
             ):
                 raise ValueError("DHP text training needs one fixed all-rank FSDP mesh and static CP, TP and EP of 1")
             unwrapped = getattr(self.model, "module", self.model)
-            visual = getattr(getattr(unwrapped, "model", None), "visual", None)
-            # Use the actual tower after freezing and FSDP wrapping. Partly
-            # frozen towers do not match either full-stage calibration.
-            flags = {p.requires_grad for p in visual.parameters()} if visual is not None else set()
-            vision_trainable = flags.pop() if len(flags) == 1 else None
-            self.dhp_router = DHPTextRouter(args.features.dhp, getattr(unwrapped, "config", None),
-                                            vision_trainable=vision_trainable)
+            model_config = getattr(unwrapped, "config", None)
+            model_id = getattr(args.model, "model_id", None)
+            adapter = resolve_dhp_adapter(model_id, model_config)
+            vision_trainable = adapter.detect_vision_trainable(unwrapped)
+            self.dhp_router = DHPTextRouter(
+                args.features.dhp,
+                model_config,
+                vision_trainable=vision_trainable,
+                model_id=model_id,
+                adapter=adapter,
+            )
 
         # Load checkpoint if specified
         if args.training.load:
@@ -263,20 +272,29 @@ class TrainEngine:
         # Each routed count already includes every unique target in its replicated logical pool.
         valid_tokens = sum(batch.valid_tokens for batch in microbatches)
         global_loss_sum = None
+        global_aux_loss_sum = None
         residency_mode = getattr(self.dhp_router, "weight_residency", "none")
-        residency_modules = _dhp_residency_modules(self.model, residency_mode)
+        residency_modules = _dhp_residency_modules(self.model, residency_mode, self.dhp_router.adapter)
         completed = False
         try:
+            microbatch_count = len(microbatches)
             for index, prepared in enumerate(microbatches):
-                is_last = index == len(microbatches) - 1
+                is_last = index == microbatch_count - 1
                 configure_hsdp_gradient_sync(self.model, is_last)
                 if residency_modules:
                     _set_reshard_flags(residency_modules, after_forward=False, after_backward=is_last)
-                local_loss_sum = self._dhp_forward_backward(prepared, valid_tokens)
+                local_loss_sum, local_aux_loss = self._dhp_forward_backward(
+                    prepared, valid_tokens, microbatch_count=microbatch_count
+                )
                 if global_loss_sum is None:
                     global_loss_sum = local_loss_sum.clone()
                 else:
                     global_loss_sum.add_(local_loss_sum)
+                if local_aux_loss is not None:
+                    if global_aux_loss_sum is None:
+                        global_aux_loss_sum = local_aux_loss.clone()
+                    else:
+                        global_aux_loss_sum.add_(local_aux_loss)
             completed = True
         finally:
             if residency_modules:
@@ -289,10 +307,23 @@ class TrainEngine:
                                 module.reshard()
 
         torch.distributed.all_reduce(global_loss_sum, op=torch.distributed.ReduceOp.SUM)
-        global_loss = (global_loss_sum / valid_tokens).item()
-        return {"loss": global_loss, "total loss": global_loss}
+        global_lm_loss = (global_loss_sum / valid_tokens).item()
+        if global_aux_loss_sum is not None:
+            torch.distributed.all_reduce(global_aux_loss_sum, op=torch.distributed.ReduceOp.SUM)
+            avg_aux_loss = (global_aux_loss_sum / self.dhp_router.world_size).item()
+            aux_coef = self.args.features.loss_cfg.router_aux_loss_coef
+            global_total_loss = global_lm_loss + aux_coef * avg_aux_loss
+            return {
+                "loss": global_total_loss,
+                "total loss": global_total_loss,
+                "lm loss": global_lm_loss,
+                "aux loss": avg_aux_loss,
+            }
+        return {"loss": global_lm_loss, "total loss": global_lm_loss}
 
-    def _dhp_forward_backward(self, prepared, valid_tokens):
+    def _dhp_forward_backward(self, prepared, valid_tokens, *, microbatch_count: int = 1):
+        from mindspeed_mm.fsdp.distributed.context_parallel.dhp_model_utils import call_dhp_model
+
         inputs = {"input_ids": prepared.input_ids}
         use_sparse_lm_head = (getattr(self.dhp_router, "sparse_lm_head", False)
                               and not getattr(self.model, "enable_chunk_loss", False))
@@ -307,6 +338,13 @@ class TrainEngine:
             inputs["labels"] = labels
         if prepared.pixel_values_videos is not None:
             inputs.update(pixel_values_videos=prepared.pixel_values_videos, video_grid_thw=prepared.video_grid_thw)
+        non_tensor_modality = {}
+        if getattr(prepared, "modality_inputs", None):
+            for key, value in prepared.modality_inputs.items():
+                if isinstance(value, torch.Tensor):
+                    inputs[key] = value
+                else:
+                    non_tensor_modality[key] = value
         if prepared.attention_mask is not None:
             inputs["attention_mask"] = prepared.attention_mask
             inputs["dhp_validated_attention_mask"] = True
@@ -319,6 +357,8 @@ class TrainEngine:
         param_dtype = self.args.parallel.fsdp_plan.param_dtype
         float_dtype = get_dtype(param_dtype) if param_dtype else None
         inputs = move_to_device(inputs, float_dtype)
+        if non_tensor_modality:
+            inputs.update(non_tensor_modality)
         if prepared.video_grid_tuples is not None:
             inputs["dhp_video_grid_tuples"] = prepared.video_grid_tuples
         if prepared.source_grid_tuples is not None:
@@ -331,9 +371,13 @@ class TrainEngine:
             inputs["dhp_vision_owners"] = prepared.vision_owners
         if prepared.replicated_vision:
             inputs["dhp_replicated_vision"] = True
+        aux_coef = getattr(getattr(self.args.features, "loss_cfg", None), "router_aux_loss_coef", 0.0)
+        if aux_coef > 0.0:
+            inputs["output_router_logits"] = True
         labels = inputs.pop("labels", None)
         TrainingContext().set_training_stage(TrainingStage.FORWARD)
-        output = self.model(**inputs, dhp_context=prepared.context, use_cache=False)
+        output = call_dhp_model(self.model, inputs, prepared.context)
+        inputs.pop("pixel_values", None)
         inputs.pop("pixel_values_videos", None)
         if labels is None:
             loss_sum = output.logits.float().sum() * 0.0
@@ -342,10 +386,16 @@ class TrainEngine:
             loss_sum = torch.nn.functional.cross_entropy(logits, labels, ignore_index=-100, reduction="sum")
         # FSDP averages gradients across the fixed world mesh; the denominator covers the whole step.
         loss = loss_sum * (self.dhp_router.world_size / valid_tokens)
+        local_aux_loss = None
+        if aux_coef > 0.0:
+            aux_loss = getattr(output, "aux_loss", None)
+            if isinstance(aux_loss, torch.Tensor):
+                loss = loss + (aux_coef / microbatch_count) * aux_loss
+                local_aux_loss = aux_loss.detach().float() / microbatch_count
         TrainingContext().set_training_stage(TrainingStage.BACKWARD)
         loss.backward()
 
-        return loss_sum.detach()
+        return loss_sum.detach(), local_aux_loss
 
     def train_step(self, train_dataloader_iter):
         """Perform a single training step with gradient accumulation."""

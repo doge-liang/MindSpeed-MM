@@ -46,9 +46,23 @@ from mindspeed_mm.fsdp.distributed.context_parallel.communication import (
     gather_forward_split_backward,
     split_forward_gather_backward_with_cp,
     gather_forward_split_backward_with_cp,
+    packed_data_split_forward_gather_backward,
     packed_data_split_forward_gather_backward_with_cp,
     packed_data_gather_forward_split_backward_with_cp
 )
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_model_utils import (
+    _DHP_VIT_GRID_CACHE,
+    apply_dhp_deepstack,
+    build_packed_mrope_positions,
+    dhp_attention_total_seq_len,
+    dhp_encode_qwen_vision,
+    dhp_spatial_video_attention as _spatial_video_attention,
+    dhp_vision_patch_merger_forward,
+    dhp_vision_pos_and_rotary,
+    prepare_dhp_decoder_inputs,
+    validate_dhp_vlm_forward_args,
+)
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_runtime import DHPContext, packed_zigzag_indices
 from mindspeed_mm.fsdp.distributed.parallel_state import get_parallel_state
 from mindspeed_mm.fsdp.utils.register import model_register
 from mindspeed_mm.fsdp.distributed.context_parallel.utils import cal_split_sizes, cal_split_sizes_multi
@@ -342,8 +356,9 @@ class Qwen3VLMoeTextAttention(nn.Module):
         if self.config._attn_implementation != "eager":
             attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
-        # Modification: add total_seq_len、 for Attention
-        total_seq_len = get_seq_len("total")
+        total_seq_len = dhp_attention_total_seq_len(
+            hidden_states, kwargs.get("dhp_context"), kwargs, lambda: get_seq_len("total")
+        )
         attn_output, attn_weights = attention_interface(
             self,
             query_states,
@@ -547,7 +562,9 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         self.act_fn = nn.GELU()
         self.linear_fc2 = nn.Linear(self.hidden_size, config.out_hidden_size)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, spatial_ring=None, split_sizes=None) -> torch.Tensor:
+        if spatial_ring is not None:
+            return dhp_vision_patch_merger_forward(self, x, spatial_ring, split_sizes)
         # Modifcation: Gather x from all context parallel ranks for downsampling
         ps = get_parallel_state()
         if ps.is_cp_enable():
@@ -619,6 +636,12 @@ class Qwen3VLMoeVisionAttention(nn.Module):
         )
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)# tnd
+        if kwargs.get("spatial_ring") is not None:
+            output = _spatial_video_attention(
+                query_states, key_states, value_states, self.num_heads, self.scaling, self.attention_dropout,
+                kwargs["spatial_ring"], kwargs["split_sizes"],
+            )
+            return self.proj(output.reshape(seq_length, -1))
 
         attention_interface: Callable = eager_attention_forward
         if self.config._attn_implementation != "eager":
@@ -857,37 +880,57 @@ class Qwen3VLMoeVisionModel(Qwen3VLMoePreTrainedModel):
         Returns:
             `torch.Tensor`: hidden_states.
         """
+        dhp_grid_thw = kwargs.pop("dhp_grid_thw", None)
+        if dhp_grid_thw is not None and torch.jit.is_tracing():
+            dhp_grid_thw = None
+        spatial_ring = kwargs.get("spatial_ring")
         hidden_states = self.patch_embed(hidden_states)
 
-        pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
-        hidden_states = hidden_states + pos_embeds
+        if dhp_grid_thw is None:
+            pos_embeds = self.fast_pos_embed_interpolate(grid_thw)
+            hidden_states = hidden_states + pos_embeds
 
-        rotary_pos_emb = self.rot_pos_emb(grid_thw)
+            rotary_pos_emb = self.rot_pos_emb(grid_thw)
+        else:
+            hidden_states, rotary_pos_emb, plan = dhp_vision_pos_and_rotary(
+                self, hidden_states, dhp_grid_thw, cache=_DHP_VIT_GRID_CACHE
+            )
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
         rotary_pos_emb = rotary_pos_emb.reshape(seq_len, -1)
 
-        cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
-            dim=0,
-            # Select dtype based on the following factors:
-            #  - FA2 requires that cu_seqlens_q must have dtype int32
-            #  - torch.onnx.export requires that cu_seqlens_q must have same dtype as grid_thw
-            dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
-        )
-        # Modification: cu_seqlens move to cpu, in case of cpu-gpu synchronizing on NPU
-        cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
-        if IS_NPU_AVAILABLE:
-            cu_seqlens = cu_seqlens.cpu()
+        if dhp_grid_thw is None:
+            cu_seqlens = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cumsum(
+                dim=0,
+                # Select dtype based on the following factors:
+                #  - FA2 requires that cu_seqlens_q must have dtype int32
+                #  - torch.onnx.export requires that cu_seqlens_q must have same dtype as grid_thw
+                dtype=grid_thw.dtype if torch.jit.is_tracing() else torch.int32,
+            )
+            # Modification: cu_seqlens move to cpu, in case of cpu-gpu synchronizing on NPU
+            cu_seqlens = F.pad(cu_seqlens, (1, 0), value=0)
+            if IS_NPU_AVAILABLE:
+                cu_seqlens = cu_seqlens.cpu()
 
-        # Modification: slice rotary_pos_emb and hidden_states if using cp
-        # Set global sequence length variables for cp
-        sequence_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cpu()
+            # Modification: slice rotary_pos_emb and hidden_states if using cp
+            # Set global sequence length variables for cp
+            sequence_lengths = torch.repeat_interleave(grid_thw[:, 1] * grid_thw[:, 2], grid_thw[:, 0]).cpu()
+        else:
+            cu_seqlens = plan.cu_seqlens
+            sequence_lengths = plan.sequence_lengths
         set_seq_len("visual", seq_len)
         set_seq_len("per_visual", sequence_lengths)
         ps = get_parallel_state()
         # Split sequences across context parallel groups for distributed processing
-        if ps.is_cp_enable():
+        if spatial_ring is not None:
+            lengths = sequence_lengths.tolist()
+            split_sizes = cal_split_sizes_multi(lengths, spatial_ring.size)
+            cu_seqlens = F.pad(split_sizes[spatial_ring.rank].cumsum(0), (1, 0))
+            rotary_pos_emb = packed_data_split_forward_gather_backward(rotary_pos_emb, spatial_ring.group, lengths)
+            hidden_states = packed_data_split_forward_gather_backward(hidden_states, spatial_ring.group, lengths)
+            kwargs["split_sizes"] = split_sizes
+        elif ps.is_cp_enable():
             rotary_pos_emb = packed_data_split_forward_gather_backward_with_cp(rotary_pos_emb, dim=0, seq_lens=sequence_lengths)
             hidden_states = packed_data_split_forward_gather_backward_with_cp(hidden_states, dim=0, seq_lens=sequence_lengths)
             # update cu_seqlens if ring
@@ -909,12 +952,19 @@ class Qwen3VLMoeVisionModel(Qwen3VLMoePreTrainedModel):
                 **kwargs,
             )
             if layer_num in self.deepstack_visual_indexes:
-                deepstack_feature = self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)](
-                    hidden_states
+                merger = self.deepstack_merger_list[self.deepstack_visual_indexes.index(layer_num)]
+                deepstack_feature = (
+                    merger(hidden_states, spatial_ring=spatial_ring, split_sizes=split_sizes)
+                    if spatial_ring is not None
+                    else merger(hidden_states)
                 )
                 deepstack_feature_lists.append(deepstack_feature)
 
-        hidden_states = self.merger(hidden_states)
+        hidden_states = (
+            self.merger(hidden_states, spatial_ring=spatial_ring, split_sizes=split_sizes)
+            if spatial_ring is not None
+            else self.merger(hidden_states)
+        )
 
         # Modification: Gather outputs from all context parallel ranks for the final result
         set_seq_len("visual", seq_len // self.spatial_merge_size ** 2)
@@ -1028,6 +1078,7 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
         # args for deepstack
         visual_pos_masks: Optional[torch.Tensor] = None,
         deepstack_visual_embeds: Optional[list[torch.Tensor]] = None,
+        dhp_context: Optional[DHPContext] = None,
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Union[tuple, BaseModelOutputWithPast]:
         r"""
@@ -1037,6 +1088,8 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
             The deepstack visual embeddings. The shape is (num_layers, visual_seqlen, embed_dim).
             The feature is extracted from the different visual encoder layers, and fed to the decoder
             hidden states.
+        dhp_context (`DHPContext`, *optional*):
+            Per-microbatch Ring group for FSDP2 dynamic hybrid parallelism.
         """
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
@@ -1048,7 +1101,10 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if cache_position is None:
+        segments = kwargs.get("dhp_segment_lengths")
+        if cache_position is None and segments is not None:
+            cache_position = torch.cat([torch.arange(size, device=inputs_embeds.device) for size in segments])
+        elif cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
@@ -1067,7 +1123,34 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
             text_position_ids = position_ids[0]
 
         use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
-        if use_packing:
+        if dhp_context is not None:
+            state = prepare_dhp_decoder_inputs(
+                self,
+                inputs_embeds,
+                attention_mask,
+                position_ids,
+                text_position_ids,
+                cache_position,
+                dhp_context,
+                segments=segments,
+                validated_mask=kwargs.pop("dhp_validated_attention_mask", False),
+                visual_pos_masks=visual_pos_masks,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+                precomputed_visual_positions=kwargs.pop("dhp_visual_positions", None),
+                use_cache=use_cache,
+                past_key_values=past_key_values,
+                use_packing=use_packing,
+                model_name="Qwen3-VL-MoE",
+            )
+            attention_mask = None
+            inputs_embeds = state.inputs_embeds
+            position_ids = state.position_ids
+            text_position_ids = state.text_position_ids
+            cache_position = state.cache_position
+            deepstack_visual_embeds = state.deepstack_visual_embeds
+            local_visual_positions = state.local_visual_positions
+            kwargs["dhp_context"] = dhp_context
+        elif use_packing:
             attention_mask = None
         else:
             attention_mask = create_causal_mask(
@@ -1079,18 +1162,19 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
                 position_ids=text_position_ids,
             )
 
-        # Modification: For Ulysses, cu_seq_len needs to be calculated before position_ids split
-        ps = get_parallel_state()
-        if ps.is_ulysses_enable() and use_packing:
-            kwargs.update(generate_ulysses_cu_seqlen_params(text_position_ids))
+        if dhp_context is None:
+            # Modification: For Ulysses, cu_seq_len needs to be calculated before position_ids split
+            ps = get_parallel_state()
+            if ps.is_ulysses_enable() and use_packing:
+                kwargs.update(generate_ulysses_cu_seqlen_params(text_position_ids))
 
-        # Modification: sequence parallel patch
-        total_seq_len = inputs_embeds.shape[1]
-        set_seq_len("total", total_seq_len)
-        if self.training and ps.is_cp_enable():
-            position_ids = split_forward_gather_backward_with_cp(position_ids, dim=2)
-            text_position_ids = split_forward_gather_backward_with_cp(text_position_ids, dim=1)
-            inputs_embeds = split_forward_gather_backward_with_cp(inputs_embeds, dim=1)
+            # Modification: sequence parallel patch
+            total_seq_len = inputs_embeds.shape[1]
+            set_seq_len("total", total_seq_len)
+            if self.training and ps.is_cp_enable():
+                position_ids = split_forward_gather_backward_with_cp(position_ids, dim=2)
+                text_position_ids = split_forward_gather_backward_with_cp(text_position_ids, dim=1)
+                inputs_embeds = split_forward_gather_backward_with_cp(inputs_embeds, dim=1)
 
         hidden_states = inputs_embeds
 
@@ -1112,11 +1196,16 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
 
             # add visual features to the hidden states of first several layers
             if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                hidden_states = self._deepstack_process(
-                    hidden_states,
-                    visual_pos_masks,
-                    deepstack_visual_embeds[layer_idx],
-                )
+                if dhp_context is None:
+                    hidden_states = self._deepstack_process(
+                        hidden_states,
+                        visual_pos_masks,
+                        deepstack_visual_embeds[layer_idx],
+                    )
+                else:
+                    hidden_states = apply_dhp_deepstack(
+                        hidden_states, local_visual_positions, deepstack_visual_embeds[layer_idx]
+                    )
 
         hidden_states = self.norm(hidden_states)
 
@@ -1173,6 +1262,7 @@ class Qwen3VLMoeModelOutputWithPast(ModelOutput):
     hidden_states: Optional[tuple[torch.FloatTensor]] = None
     attentions: Optional[tuple[torch.FloatTensor]] = None
     rope_deltas: Optional[torch.LongTensor] = None
+    router_logits: Optional[tuple[torch.FloatTensor]] = None
 
 
 @auto_docstring
@@ -1355,6 +1445,33 @@ class Qwen3VLMoeModel(Qwen3VLMoePreTrainedModel):
         image_embeds = torch.split(image_embeds, split_sizes)
         return image_embeds, deepstack_image_embeds
 
+    def _get_dhp_video_features(
+        self,
+        pixels,
+        grid,
+        context,
+        *,
+        transfer=None,
+        source_grid=None,
+        replicated=False,
+        owners=None,
+        grid_tuples=None,
+        source_grid_tuples=None,
+    ):
+        return dhp_encode_qwen_vision(
+            self.visual,
+            self.get_video_features,
+            pixels,
+            grid,
+            context,
+            transfer=transfer,
+            source_grid=source_grid,
+            replicated=replicated,
+            owners=owners,
+            grid_tuples=grid_tuples,
+            source_grid_tuples=source_grid_tuples,
+        )
+
     def get_placeholder_mask(
         self,
         input_ids: torch.LongTensor,
@@ -1436,7 +1553,23 @@ class Qwen3VLMoeModel(Qwen3VLMoePreTrainedModel):
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         if pixel_values_videos is not None:
-            video_embeds, deepstack_video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw)
+            context = kwargs.get("dhp_context")
+            if context is None:
+                video_embeds, deepstack_video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw)
+            else:
+                grid_tuples = kwargs.pop("dhp_video_grid_tuples", None)
+                source_grid_tuples = kwargs.pop("dhp_source_grid_tuples", None)
+                video_embeds, deepstack_video_embeds = self._get_dhp_video_features(
+                    pixel_values_videos,
+                    video_grid_thw,
+                    context,
+                    transfer=kwargs.pop("dhp_vision_transfer", None),
+                    source_grid=kwargs.pop("dhp_source_grid_thw", None),
+                    replicated=kwargs.pop("dhp_replicated_vision", False),
+                    owners=kwargs.pop("dhp_vision_owners", None),
+                    grid_tuples=grid_tuples,
+                    source_grid_tuples=source_grid_tuples,
+                )
             video_embeds = torch.cat(video_embeds, dim=0).to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self.get_placeholder_mask(
                 input_ids, inputs_embeds=inputs_embeds, video_features=video_embeds
@@ -1466,6 +1599,13 @@ class Qwen3VLMoeModel(Qwen3VLMoePreTrainedModel):
             video_mask = video_mask[..., 0]
             visual_pos_masks = video_mask
             deepstack_visual_embeds = deepstack_video_embeds
+
+        segments = kwargs.get("dhp_segment_lengths")
+        if position_ids is None and segments is not None:
+            position_ids = build_packed_mrope_positions(
+                self.get_rope_index, input_ids, attention_mask, video_grid_thw, segments
+            )
+            self.rope_deltas = None
 
         if position_ids is None:
             attention_mask_tensor = (
@@ -1512,6 +1652,8 @@ class Qwen3VLMoeModel(Qwen3VLMoePreTrainedModel):
                     delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=0)
                 position_ids = position_ids.add(delta)
                 position_ids = position_ids.unsqueeze(0).expand(3, -1, -1)
+        elif kwargs.get("dhp_context") is not None:
+            self.rope_deltas = None
 
         outputs = self.language_model(
             input_ids=None,
@@ -1562,6 +1704,8 @@ class Qwen3VLMoeCausalLMOutputWithPast(ModelOutput):
     hidden_states: Optional[tuple[torch.FloatTensor]] = None
     attentions: Optional[tuple[torch.FloatTensor]] = None
     rope_deltas: Optional[torch.LongTensor] = None
+    aux_loss: Optional[torch.FloatTensor] = None
+    router_logits: Optional[tuple[torch.FloatTensor]] = None
 
 
 def load_balancing_loss_func(
@@ -1727,6 +1871,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
         video_grid_thw: Optional[torch.LongTensor] = None,
         cache_position: Optional[torch.LongTensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        dhp_context: Optional[DHPContext] = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> Union[tuple, Qwen3VLMoeCausalLMOutputWithPast]:
         r"""
@@ -1738,10 +1883,25 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             The temporal, height and width of feature shape of each image in LLM.
         video_grid_thw (`torch.LongTensor` of shape `(num_videos, 3)`, *optional*):
             The temporal, height and width of feature shape of each video in LLM.
+        dhp_context (`DHPContext`, *optional*):
+            Per-microbatch Ring group for FSDP2 dynamic hybrid parallelism.
 
         Example:
             TODO: Add example
         """
+        if dhp_context is not None:
+            validate_dhp_vlm_forward_args(
+                self,
+                dhp_context,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                labels=labels,
+                model_name="Qwen3-VL-MoE",
+            )
+            kwargs["dhp_context"] = dhp_context
+
         outputs = self.model(
             input_ids=input_ids,
             pixel_values=pixel_values,
@@ -1770,26 +1930,38 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             if labels is not None:
                 loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size)
         # Modification: all gather loss in all cp ranks for scaling up the grad.
-        ps = get_parallel_state()
-        if ps.is_cp_enable():
-            loss = gather_forward_split_backward(loss.unsqueeze(0), ps.get_cp_group(), dim=0)
-            loss = loss.sum()
+        if dhp_context is None:
+            ps = get_parallel_state()
+            if ps.is_cp_enable():
+                loss = gather_forward_split_backward(loss.unsqueeze(0), ps.get_cp_group(), dim=0)
+                loss = loss.sum()
 
         aux_loss = None
         if kwargs.get("output_router_logits", False):
             router_aux_loss_coef = self.config.text_config.router_aux_loss_coef
-            if attention_mask is not None:
-                ps = get_parallel_state()
-                split_sizes = cal_split_sizes(attention_mask.shape[-1], ps.get_ulysses_group_size())
-                attention_mask = split_forward_gather_backward(attention_mask, ps.get_ulysses_group(), dim=1,
-                                                               grad_scale="down", split_sizes=split_sizes)
+            aux_mask = attention_mask
+            if aux_mask is not None:
+                if dhp_context is not None:
+                    if dhp_context.size > 1:
+                        segments = kwargs.get("dhp_segment_lengths")
+                        group_lengths = segments if segments is not None else (aux_mask.shape[1],)
+                        indices = packed_zigzag_indices(group_lengths, dhp_context, aux_mask.device)
+                        aux_mask = aux_mask.index_select(1, indices)
+                    aux_mask = aux_mask.to(dtype=torch.long)
+                else:
+                    ps = get_parallel_state()
+                    split_sizes = cal_split_sizes(aux_mask.shape[-1], ps.get_ulysses_group_size())
+                    aux_mask = split_forward_gather_backward(
+                        aux_mask, ps.get_ulysses_group(), dim=1, grad_scale="down", split_sizes=split_sizes
+                    )
             aux_loss = load_balancing_loss_func(
-                outputs.router_logits,
+                getattr(outputs, "router_logits", None),
                 self.config.text_config.num_experts,
                 self.config.text_config.num_experts_per_tok,
-                attention_mask,
+                aux_mask,
             )
-            loss += router_aux_loss_coef * aux_loss
+            if loss is not None:
+                loss += router_aux_loss_coef * aux_loss
 
         return Qwen3VLMoeCausalLMOutputWithPast(
             loss=loss,
@@ -1798,6 +1970,8 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLMoePreTrainedModel, GenerationMi
             hidden_states=outputs.hidden_states,
             attentions=outputs.attentions,
             rope_deltas=outputs.rope_deltas,
+            aux_loss=aux_loss if isinstance(aux_loss, torch.Tensor) else None,
+            router_logits=getattr(outputs, "router_logits", None),
         )
 
     def prepare_inputs_for_generation(

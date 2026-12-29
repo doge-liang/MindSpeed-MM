@@ -33,6 +33,7 @@ case "${1:-cpu}" in
     video-cpu)
         export NON_MEGATRON=true TORCH_DEVICE_BACKEND_AUTOLOAD=0
         "$python" "$test_dir/test_qwen_dhp_video.py" -v
+        "$python" "$test_dir/test_qwen3_vl_moe_dhp.py" -v
         "$python" -m torch.distributed.run --standalone --nproc-per-node=4 "$test_dir/dhp_video_router_smoke.py" --device cpu
         "$python" -m torch.distributed.run --standalone --nproc-per-node=4 "$test_dir/dhp_qwen_video_gloo.py"
         "$python" -m torch.distributed.run --standalone --nproc-per-node=3 "$test_dir/dhp_native_spatial_vjp.py"

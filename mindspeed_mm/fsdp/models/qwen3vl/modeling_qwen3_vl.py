@@ -13,8 +13,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 from dataclasses import dataclass
-from itertools import accumulate
-from threading import Lock
 from typing import Any, Callable, Optional, Union
 
 import torch
@@ -48,10 +46,21 @@ from mindspeed_mm.fsdp.distributed.context_parallel.communication import (
     gather_forward_split_backward_with_cp,
     packed_data_split_forward_gather_backward_with_cp,
     packed_data_split_forward_gather_backward,
-    packed_data_gather_forward_split_backward,
     packed_data_gather_forward_split_backward_with_cp
 )
-from mindspeed_mm.fsdp.distributed.context_parallel.dhp_runtime import DHPContext, packed_zigzag_indices
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_model_utils import (
+    _DHP_VIT_GRID_CACHE,
+    apply_dhp_deepstack,
+    build_packed_mrope_positions,
+    dhp_attention_total_seq_len,
+    dhp_encode_qwen_vision,
+    dhp_spatial_video_attention as _spatial_video_attention,
+    dhp_vision_patch_merger_forward,
+    dhp_vision_pos_and_rotary,
+    prepare_dhp_decoder_inputs,
+    validate_dhp_vlm_forward_args,
+)
+from mindspeed_mm.fsdp.distributed.context_parallel.dhp_runtime import DHPContext
 from mindspeed_mm.fsdp.distributed.context_parallel.utils import cal_split_sizes, cal_split_sizes_multi
 from mindspeed_mm.fsdp.distributed.context_parallel.utils import generate_ulysses_cu_seqlen_params
 
@@ -152,13 +161,7 @@ class Qwen3VLVisionPatchMerger(nn.Module):
     def forward(self, x: torch.Tensor, spatial_ring=None, split_sizes=None) -> torch.Tensor:
         # In the pure Ring, every member computes a replica of the spatial merger.
         if spatial_ring is not None:
-            if not self.use_postshuffle_norm:
-                x = self.norm(x)
-            x = packed_data_gather_forward_split_backward(x, split_sizes, spatial_ring.group, dim=0)
-            x = x.reshape(-1, self.hidden_size)
-            if self.use_postshuffle_norm:
-                x = self.norm(x)
-            return self.linear_fc2(self.act_fn(self.linear_fc1(x)))
+            return dhp_vision_patch_merger_forward(self, x, spatial_ring, split_sizes)
         # Modifcation: Gather x from all context parallel ranks for downsampling
         ps = get_parallel_state()
         if ps.is_cp_enable():
@@ -533,12 +536,9 @@ class Qwen3VLTextAttention(nn.Module):
         if self.config._attn_implementation != "eager":
             attention_interface = ALL_ATTENTION_FUNCTIONS[self.config._attn_implementation]
 
-        dhp_context = kwargs.get("dhp_context")
-        if dhp_context is None:
-            total_seq_len = get_seq_len("total")
-        else:
-            kwargs["input_layout"] = "BNSD"
-            total_seq_len = hidden_states.shape[1] * dhp_context.size
+        total_seq_len = dhp_attention_total_seq_len(
+            hidden_states, kwargs.get("dhp_context"), kwargs, lambda: get_seq_len("total")
+        )
         attn_output, attn_weights = attention_interface(
             self,
             query_states,
@@ -661,85 +661,6 @@ class Qwen3VLPreTrainedModel(PreTrainedModel):
         "hidden_states": Qwen3VLTextDecoderLayer,
         "attentions": Qwen3VLTextAttention,
     }
-
-
-@dataclass(frozen=True)
-class _DHPVisionGridPlan:
-    idx_tensor: torch.Tensor
-    weight_tensor: torch.Tensor
-    hw_splits: tuple[int, ...]
-    rot_pos_ids: torch.Tensor
-    max_hw: int
-    cu_seqlens: torch.Tensor
-    sequence_lengths: torch.Tensor
-
-
-_DHP_VIT_GRID_CACHE = {}
-_DHP_VIT_GRID_CACHE_LOCK = Lock()
-
-
-def _dhp_vit_grid_plan(device, pos_embed_dtype, num_grid_per_side, spatial_merge_size, grid_tuples):
-    key = (device, pos_embed_dtype, num_grid_per_side, spatial_merge_size, grid_tuples, bool(IS_NPU_AVAILABLE))
-    plan = _DHP_VIT_GRID_CACHE.get(key)
-    if plan is not None:
-        return plan
-
-    indices, weights, coordinates = [], [], []
-    merge_size = spatial_merge_size
-    # A plan first cached during inference can also be used during training.
-    with torch.inference_mode(False):
-        for t, h, w in grid_tuples:
-            h_idxs = torch.linspace(0, num_grid_per_side - 1, h, dtype=torch.float32, device="cpu")
-            w_idxs = torch.linspace(0, num_grid_per_side - 1, w, dtype=torch.float32, device="cpu")
-            h_idxs_floor = h_idxs.int()
-            w_idxs_floor = w_idxs.int()
-            h_idxs_ceil = (h_idxs_floor + 1).clip(max=num_grid_per_side - 1)
-            w_idxs_ceil = (w_idxs_floor + 1).clip(max=num_grid_per_side - 1)
-            dh = h_idxs - h_idxs_floor
-            dw = w_idxs - w_idxs_floor
-            base_h = h_idxs_floor * num_grid_per_side
-            base_h_ceil = h_idxs_ceil * num_grid_per_side
-            indices.append(torch.stack([
-                (base_h[None].T + w_idxs_floor[None]).flatten(),
-                (base_h[None].T + w_idxs_ceil[None]).flatten(),
-                (base_h_ceil[None].T + w_idxs_floor[None]).flatten(),
-                (base_h_ceil[None].T + w_idxs_ceil[None]).flatten(),
-            ]))
-            weights.append(torch.stack([
-                ((1 - dh)[None].T * (1 - dw)[None]).flatten(),
-                ((1 - dh)[None].T * dw[None]).flatten(),
-                (dh[None].T * (1 - dw)[None]).flatten(),
-                (dh[None].T * dw[None]).flatten(),
-            ]))
-
-            merged_h, merged_w = h // merge_size, w // merge_size
-            block_rows = torch.arange(merged_h, device="cpu")
-            block_cols = torch.arange(merged_w, device="cpu")
-            intra_row = torch.arange(merge_size, device="cpu")
-            intra_col = torch.arange(merge_size, device="cpu")
-            row_idx = block_rows[:, None, None, None] * merge_size + intra_row[None, None, :, None]
-            col_idx = block_cols[None, :, None, None] * merge_size + intra_col[None, None, None, :]
-            row_idx = row_idx.expand(merged_h, merged_w, merge_size, merge_size).reshape(-1)
-            col_idx = col_idx.expand(merged_h, merged_w, merge_size, merge_size).reshape(-1)
-            coordinates.append(torch.stack((row_idx, col_idx), dim=-1).repeat(t, 1))
-
-        frame_lens = [h * w for t, h, w in grid_tuples for _ in range(t)]
-        cu_seqlens_cpu = torch.tensor([0, *accumulate(frame_lens)], dtype=torch.int32, device="cpu")
-        plan = _DHPVisionGridPlan(
-            idx_tensor=torch.cat(indices, dim=1).to(dtype=torch.long).to(device=device),
-            weight_tensor=torch.cat(weights, dim=1).to(dtype=pos_embed_dtype).to(device=device),
-            hw_splits=tuple(h * w for _, h, w in grid_tuples),
-            rot_pos_ids=torch.cat(coordinates).to(device=device),
-            max_hw=max(max(h, w) for _, h, w in grid_tuples),
-            cu_seqlens=cu_seqlens_cpu if IS_NPU_AVAILABLE else cu_seqlens_cpu.to(device=device),
-            sequence_lengths=torch.tensor(frame_lens, dtype=torch.int64, device="cpu"),
-        )
-
-    with _DHP_VIT_GRID_CACHE_LOCK:
-        plan = _DHP_VIT_GRID_CACHE.setdefault(key, plan)
-        if len(_DHP_VIT_GRID_CACHE) > 256:
-            del _DHP_VIT_GRID_CACHE[next(iter(_DHP_VIT_GRID_CACHE))]
-    return plan
 
 
 class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
@@ -904,30 +825,9 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
 
             rotary_pos_emb = self.rot_pos_emb(grid_thw)
         else:
-            plan = _dhp_vit_grid_plan(hidden_states.device, self.pos_embed.weight.dtype, self.num_grid_per_side,
-                                      self.spatial_merge_size, dhp_grid_thw)
-            pos_embeds = self.pos_embed(plan.idx_tensor) * plan.weight_tensor[:, :, None]
-            patch_pos_embeds = pos_embeds[0] + pos_embeds[1] + pos_embeds[2] + pos_embeds[3]
-            merge_size = self.config.spatial_merge_size
-            if len(dhp_grid_thw) == 1:
-                t, h, w = dhp_grid_thw[0]
-                pos_embeds = (
-                    patch_pos_embeds.repeat(t, 1)
-                    .view(t, h // merge_size, merge_size, w // merge_size, merge_size, -1)
-                    .permute(0, 1, 3, 2, 4, 5)
-                    .flatten(0, 4)
-                )
-            else:
-                chunks = patch_pos_embeds.split(plan.hw_splits)
-                pos_embeds = torch.cat([
-                    chunk.repeat(t, 1)
-                    .view(t, h // merge_size, merge_size, w // merge_size, merge_size, -1)
-                    .permute(0, 1, 3, 2, 4, 5)
-                    .flatten(0, 4)
-                    for chunk, (t, h, w) in zip(chunks, dhp_grid_thw, strict=True)
-                ])
-            hidden_states = hidden_states + pos_embeds
-            rotary_pos_emb = self.rotary_pos_emb(plan.max_hw)[plan.rot_pos_ids].flatten(1)
+            hidden_states, rotary_pos_emb, plan = dhp_vision_pos_and_rotary(
+                self, hidden_states, dhp_grid_thw, cache=_DHP_VIT_GRID_CACHE
+            )
 
         seq_len, _ = hidden_states.size()
         hidden_states = hidden_states.reshape(seq_len, -1)
@@ -1006,23 +906,6 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
                 gather_sizes=gather_sizes
             )
         return hidden_states, deepstack_feature_lists
-
-
-def _spatial_video_attention(q, k, v, heads, scale, dropout, context, split_sizes):
-    from mindspeed_mm.fsdp.ops.flash_attn.flash_attn import do_ring_attention
-    return do_ring_attention(q, k, v, heads, scale, False, fa_layout="TND", dropout_p=dropout,
-                             seq_split_lens=split_sizes, dhp_context=context)
-
-
-def _select_dhp_visual_rows(visual_mask, token_indices):
-    """Match local sequence positions to rows of the full video's merged features."""
-    # DHP routes a single sample. ViT returns one row per True position in
-    # the full mask; timestamps and text can separate consecutive frame spans.
-    full_mask = visual_mask[0]
-    local_positions = full_mask.index_select(0, token_indices).nonzero(as_tuple=True)[0]
-    full_positions = token_indices.index_select(0, local_positions)
-    feature_rows = full_mask.cumsum(0, dtype=torch.long).index_select(0, full_positions) - 1
-    return local_positions, feature_rows
 
 
 @auto_docstring(
@@ -1112,49 +995,31 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
 
         use_packing = "cu_seqlens" in kwargs and kwargs["cu_seqlens"] is not None
         if dhp_context is not None:
-            if not self.training or use_cache or past_key_values is not None:
-                raise ValueError("Qwen3-VL DHP supports training without a KV cache only.")
-            if use_packing:
-                raise ValueError("Use dhp_segment_lengths for DHP packing instead of native cu_seqlens.")
-            if inputs_embeds.shape[0] != 1:
-                raise ValueError("Qwen3-VL DHP requires a single flattened token row per group.")
-            if self.config._attn_implementation not in ("flash_attention_2", "flash_attention_3"):
-                raise ValueError("Qwen3-VL DHP requires the native FlashAttention implementation.")
-            validated_mask = kwargs.pop("dhp_validated_attention_mask", False)
-            precomputed_visual_positions = kwargs.pop("dhp_visual_positions", None)
-            if attention_mask is not None and not validated_mask:
-                if attention_mask.shape != inputs_embeds.shape[:2]:
-                    raise ValueError("Qwen3-VL DHP requires a two-dimensional right-padding mask.")
-                valid = attention_mask.bool()
-                non_binary = ((attention_mask != 0) & (attention_mask != 1)).any()
-                invalid_padding = valid[:, 1:] & ~valid[:, :-1]
-                if segments is not None:
-                    # A segment may start with a valid token immediately after its predecessor's padding.
-                    offset = 0
-                    for size in segments[:-1]:
-                        offset += size
-                        invalid_padding[:, offset - 1] = False
-                if non_binary | invalid_padding.any():
-                    raise ValueError("DHP expects right padding within each sequence.")
-            # Causality already keeps right padding out of the attention of valid queries.
+            state = prepare_dhp_decoder_inputs(
+                self,
+                inputs_embeds,
+                attention_mask,
+                position_ids,
+                text_position_ids,
+                cache_position,
+                dhp_context,
+                segments=segments,
+                validated_mask=kwargs.pop("dhp_validated_attention_mask", False),
+                visual_pos_masks=visual_pos_masks,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+                precomputed_visual_positions=kwargs.pop("dhp_visual_positions", None),
+                use_cache=use_cache,
+                past_key_values=past_key_values,
+                use_packing=use_packing,
+                model_name="Qwen3-VL",
+            )
             attention_mask = None
-            if dhp_context.size > 1:
-                # FSDP already reduces parameter gradients. Keep each token's embedding gradient local.
-                group_lengths = segments if segments is not None else (inputs_embeds.shape[1],)
-                indices = packed_zigzag_indices(group_lengths, dhp_context, inputs_embeds.device)
-                inputs_embeds = inputs_embeds.index_select(1, indices)
-                position_ids = position_ids.index_select(2, indices)
-                text_position_ids = text_position_ids.index_select(1, indices)
-                cache_position = cache_position.index_select(0, indices)
-                if deepstack_visual_embeds is not None:
-                    local_visual_positions, visual_rows = _select_dhp_visual_rows(visual_pos_masks, indices)
-                    deepstack_visual_embeds = [
-                        feature.index_select(0, visual_rows) for feature in deepstack_visual_embeds
-                    ]
-            elif deepstack_visual_embeds is not None:
-                local_visual_positions = precomputed_visual_positions
-                if local_visual_positions is None:
-                    local_visual_positions = visual_pos_masks[0].nonzero(as_tuple=True)[0]
+            inputs_embeds = state.inputs_embeds
+            position_ids = state.position_ids
+            text_position_ids = state.text_position_ids
+            cache_position = state.cache_position
+            deepstack_visual_embeds = state.deepstack_visual_embeds
+            local_visual_positions = state.local_visual_positions
             kwargs["dhp_context"] = dhp_context
         elif use_packing:
             attention_mask = None
@@ -1204,10 +1069,9 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
                         hidden_states, visual_pos_masks, deepstack_visual_embeds[layer_idx]
                     )
                 else:
-                    # Also run with zero local visual positions: autograd must
-                    # visit the visual merger on every FSDP rank during backward.
-                    features = deepstack_visual_embeds[layer_idx].to(hidden_states)
-                    hidden_states = hidden_states.index_add(1, local_visual_positions, features.unsqueeze(0))
+                    hidden_states = apply_dhp_deepstack(
+                        hidden_states, local_visual_positions, deepstack_visual_embeds[layer_idx]
+                    )
 
         hidden_states = self.norm(hidden_states)
 
@@ -1423,42 +1287,19 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
 
     def _get_dhp_video_features(self, pixels, grid, context, *, transfer=None, source_grid=None, replicated=False,
                                 owners=None, grid_tuples=None, source_grid_tuples=None):
-        from mindspeed_mm.fsdp.distributed.context_parallel.fixed_vision import (
-            VisionTransfer, apply_cp1_leader_vjp, transfer_vision_levels,
+        return dhp_encode_qwen_vision(
+            self.visual,
+            self.get_video_features,
+            pixels,
+            grid,
+            context,
+            transfer=transfer,
+            source_grid=source_grid,
+            replicated=replicated,
+            owners=owners,
+            grid_tuples=grid_tuples,
+            source_grid_tuples=source_grid_tuples,
         )
-
-        merge_area = self.visual.spatial_merge_size ** 2
-
-        def _encode_video(px, g, g_tuples=None):
-            main, deep = self.visual(px.type(self.visual.dtype), grid_thw=g, dhp_grid_thw=g_tuples)
-            sizes = ([t * h * w // merge_area for t, h, w in g_tuples] if g_tuples is not None
-                     else (g.prod(-1) // merge_area).tolist())
-            return main.split(sizes), deep
-
-        if owners is not None:
-            if source_grid_tuples is not None:
-                return owners.encode(_encode_video, pixels, source_grid, context, grid_tuples=source_grid_tuples)
-            return owners.encode(self.get_video_features, pixels, source_grid, context)
-        if transfer is None:
-            # Direct model calls use the supplied CP group for both modalities.
-            # A spatial TND segment with fewer patches than ranks needs CP1 replicas.
-            if replicated or context.size == 1 or (
-                any(h * w < context.size for _, h, w in grid_tuples) if grid_tuples is not None
-                else (grid[:, 1] * grid[:, 2] < context.size).any().item()
-            ):
-                main, deep = (_encode_video(pixels, grid, grid_tuples) if grid_tuples is not None
-                              else self.get_video_features(pixels, grid))
-                return apply_cp1_leader_vjp(context, main, deep) if context.size > 1 else (main, deep)
-            transfer = VisionTransfer.same_group(context)
-            source_grid = grid
-            source_grid_tuples = grid_tuples
-
-        main, deep = self.visual(pixels.to(self.visual.dtype), grid_thw=source_grid, spatial_ring=transfer.source,
-                                 dhp_grid_thw=source_grid_tuples)
-        (main,), deep = transfer_vision_levels(transfer, main, deep)
-        sizes = ([t * h * w // merge_area for t, h, w in grid_tuples] if grid_tuples is not None
-                 else (grid.prod(-1) // merge_area).tolist())
-        return main.split(sizes), deep
 
     def get_placeholder_mask(
         self,
@@ -1587,15 +1428,9 @@ class Qwen3VLModel(Qwen3VLPreTrainedModel):
 
         segments = kwargs.get("dhp_segment_lengths")
         if position_ids is None and segments is not None:
-            # Each video has its own frame grid and timestamp tokens. Run the
-            # native mRoPE construction separately at each sample boundary.
-            ids_by_sample = input_ids.split(segments, dim=1)
-            masks = attention_mask.split(segments, dim=1) if attention_mask is not None else [None] * len(segments)
-            grids = video_grid_thw.split(1) if video_grid_thw is not None else [None] * len(segments)
-            position_ids = torch.cat([
-                self.get_rope_index(ids, video_grid_thw=grid, attention_mask=mask)[0]
-                for ids, grid, mask in zip(ids_by_sample, grids, masks, strict=True)
-            ], dim=-1)
+            position_ids = build_packed_mrope_positions(
+                self.get_rope_index, input_ids, attention_mask, video_grid_thw, segments
+            )
             self.rope_deltas = None  # Packed training does not create a generation-cache offset.
 
         if position_ids is None:
@@ -1770,14 +1605,16 @@ class Qwen3VLForConditionalGeneration(Qwen3VLPreTrainedModel, GenerationMixin):
             TODO: Add example
         """
         if dhp_context is not None:
-            if pixel_values is not None or image_grid_thw is not None:
-                raise ValueError("Qwen3-VL DHP currently supports text and video batches only.")
-            if (pixel_values_videos is None) != (video_grid_thw is None):
-                raise ValueError("Qwen3-VL DHP requires both video patch values and their grid.")
-            if getattr(self, "enable_chunk_loss", False):
-                raise ValueError("Qwen3-VL DHP requires chunk loss to be disabled.")
-            if labels is not None:
-                raise ValueError("Qwen3-VL DHP labels must be handled by the training step.")
+            validate_dhp_vlm_forward_args(
+                self,
+                dhp_context,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                pixel_values_videos=pixel_values_videos,
+                video_grid_thw=video_grid_thw,
+                labels=labels,
+                model_name="Qwen3-VL",
+            )
             kwargs["dhp_context"] = dhp_context
 
         outputs = self.model(
