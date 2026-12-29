@@ -455,21 +455,20 @@ def get_unaligned_cp_shapes(shapes, block_id, next_block_id):
 
 
 @lru_cache(maxsize=8)
-def compute_qkv_index(seq_lens):
-    full_indices = list(range(seq_lens[-1]))
+def compute_qkv_index(seq_lens, device=None):
+    if device is None:
+        device = torch.npu.current_device()
+    full_indices = torch.arange(seq_lens[-1], device=device)
     prev_eod_pos = 0
     kv_indices = []
     q_indices = []
     for eod_pos in seq_lens:
         mid = (eod_pos + prev_eod_pos) // 2
-        kv_indices.extend(full_indices[prev_eod_pos:mid])
-        q_indices.extend(full_indices[mid:eod_pos])
+        kv_indices.append(full_indices[prev_eod_pos:mid])
+        q_indices.append(full_indices[mid:eod_pos])
         prev_eod_pos = eod_pos
 
-    kv_index = torch.tensor(kv_indices, device=torch.npu.current_device())
-    q_index = torch.tensor(q_indices, device=torch.npu.current_device())
-
-    return q_index, kv_index
+    return torch.cat(q_indices), torch.cat(kv_indices)
 
 
 class AttentionStrategy(ABC):
@@ -963,9 +962,15 @@ class AttentionWithCp(torch.autograd.Function):
                              cp_config.cp_group_for_intra_window_send_recv_overlap)
         outer_ring = RingP2P(cp_config.cp_outer_ranks, cp_config.cp_group, cp_config.cp_group_for_send_recv_overlap)
 
-        if packed_seq_params is not None and packed_seq_params.cu_seqlens_q_padded is not None:
+        if cp_para.get("packed_local_ends") is not None:
+            # Ascend TND takes cumulative ends without a leading zero. Each
+            # local sample contains its early chunk followed by its late chunk.
+            ends = cp_para["packed_local_ends"]
+            cp_config.actual_seq_qlen = cp_config.actual_seq_kvlen = list(ends)
+            cp_config.q_index, cp_config.kv_index = compute_qkv_index(ends, q.device)
+        elif packed_seq_params is not None and packed_seq_params.cu_seqlens_q_padded is not None:
             cu_seqlens_q_padded_div_cp = packed_seq_params.cu_seqlens_q_padded // cp_config.cp_size
-            q_index, kv_index = compute_qkv_index(tuple(cu_seqlens_q_padded_div_cp.tolist()))
+            q_index, kv_index = compute_qkv_index(tuple(cu_seqlens_q_padded_div_cp.tolist()), q.device)
             packed_seq_params.q_index = q_index
             packed_seq_params.kv_index = kv_index
             cp_config.actual_seq_kvlen = cu_seqlens_q_padded_div_cp.tolist() if packed_seq_params else None
@@ -976,7 +981,7 @@ class AttentionWithCp(torch.autograd.Function):
         cp_config.is_eod_reset = (cp_config.actual_seq_kvlen is not None) and (cp_config.actual_seq_qlen is not None)
 
         if softmax_scale is None:
-            head_dim = q.shape[-1] if packed_seq_params is not None and cp_para['causal'] else q.shape[-1] // n
+            head_dim = q.shape[-1] if cp_config.is_eod_reset and cp_para['causal'] else q.shape[-1] // n
             softmax_scale = head_dim ** (-0.5)
         if cp_config.causal and attn_mask is None:
             attn_mask = torch.ones((2048, 2048), dtype=torch.bool, device=q.device)
@@ -985,19 +990,21 @@ class AttentionWithCp(torch.autograd.Function):
         if cp_config.causal:
             if cp_config.is_eod_reset:
 
-                # only first half of each sub sequence KV block need to be calculated when i <= rank
-                cp_config.kv_index = packed_seq_params.kv_index
-                # only last half of each sub sequence q block need to be calculated when i > rank
-                cp_config.q_index = packed_seq_params.q_index
+                # Each segment contributes its early KV and late Q half on
+                # different Ring steps. Legacy callers provide the indices
+                # through packed_seq_params; DHP has already set them above.
+                if packed_seq_params is not None:
+                    cp_config.kv_index = packed_seq_params.kv_index
+                    cp_config.q_index = packed_seq_params.q_index
 
-                sub_out_seq_len = (torch.tensor([0] + cp_config.actual_seq_qlen)[1:] - torch.tensor(
-                    [0] + cp_config.actual_seq_qlen)[:-1]).tolist()
+                sub_out_seq_len = [end - start for start, end in zip([0] + cp_config.actual_seq_qlen,
+                                                                     cp_config.actual_seq_qlen)]
                 seq_lens = (cp_config.actual_seq_qlen, cp_config.actual_seq_kvlen, sub_out_seq_len)
                 half_seq_lens = [[x // 2 for x in lst] for lst in seq_lens]
                 cp_config.fetch_ptrs = (seq_lens, half_seq_lens, cp_config.q_index, cp_config.kv_index)
 
-                cp_config.softmax_indices = get_selection_indices_for_tnd_softmax_update(q.shape[0], q.shape[1],
-                                                                                         tuple(half_seq_lens[2])).to(q.device)
+                cp_config.softmax_indices = get_selection_indices_for_tnd_softmax_update(
+                    q.shape[0], q.shape[1], tuple(half_seq_lens[2]), q.device)
             else:
                 # split chunk[i]~chunk[cp_size-i-1] into chunk[i] and chunk[cp_size-i-1],, [2s, b, h] -> [2, s, b, h]
                 q, k, v = [x.view(2, x.shape[0] // 2, *x.shape[1:]) for x in [q, k, v]]

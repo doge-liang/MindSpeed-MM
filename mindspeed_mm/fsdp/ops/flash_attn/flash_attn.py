@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from itertools import accumulate
 from typing import Callable, Optional, Union, List, Tuple
 import logging
 
@@ -25,6 +26,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from ...distributed.parallel_state import get_parallel_state
 from ...utils.device import IS_NPU_AVAILABLE
+from ...distributed.context_parallel.dhp_runtime import DHPContext
 from ...distributed.context_parallel.utils import cal_split_sizes
 from ...distributed.context_parallel.communication import (
     all_to_all,
@@ -181,9 +183,11 @@ def _make_qk_clip_metric_sink(
 
 def get_attn_mask(device, seq_len=2048):
     """Get or create NPU attention mask"""
-    if device not in ATTN_MASK_NPU_CACHE:
-        ATTN_MASK_NPU_CACHE[device] = torch.triu(torch.ones([seq_len, seq_len], device=device), diagonal=1).bool()
-    return ATTN_MASK_NPU_CACHE[device]
+    key = (device, seq_len)
+    if key not in ATTN_MASK_NPU_CACHE:
+        mask = torch.ones((seq_len, seq_len), dtype=torch.bool, device=device)
+        ATTN_MASK_NPU_CACHE[key] = torch.triu(mask, diagonal=1)
+    return ATTN_MASK_NPU_CACHE[key]
 
 
 def _convert_cu_seq_lens(
@@ -291,12 +295,22 @@ def do_ring_attention(
     dropout_p=0.0,
     seq_split_lens: Optional[list[int] | torch.Tensor] = None,
     metric_sink: Optional[Callable[[torch.Tensor], None]] = None,
+    dhp_context: Optional[DHPContext] = None,
+    packed_local_ends: Optional[tuple[int, ...]] = None,
 ):
-    ps = get_parallel_state()
-    cp_group = ps.get_ring_group()
-    cp_size = ps.get_ring_group_size()
-    rank = ps.get_ring_rank()
-    cp_global_ranks = ps.get_ring_device_mesh().mesh.tolist()
+    if dhp_context is None:
+        ps = get_parallel_state()
+        cp_group = ps.get_ring_group()
+        cp_size = ps.get_ring_group_size()
+        rank = ps.get_ring_rank()
+        cp_global_ranks = ps.get_ring_device_mesh().mesh.tolist()
+    else:
+        cp_group = dhp_context.group
+        if cp_group is None:
+            raise ValueError("DHP Ring requires a multi-rank process group.")
+        cp_size = dhp_context.size
+        rank = dhp_context.rank
+        cp_global_ranks = list(dhp_context.ranks)
 
     cp_para = dict()
 
@@ -310,6 +324,9 @@ def do_ring_attention(
     cp_para["megatron_cp_in_bnsd"] = fa_layout.upper() == "BNSD"
     cp_para["metric_sink"] = metric_sink
 
+    if is_causal and attn_mask is None:
+        attn_mask = get_attn_mask(q.device)
+
     if fa_layout.upper() == "SBH" or fa_layout.upper() == "BNSD":
         # input shapes is a 1-D list
         if seq_split_lens is not None:
@@ -322,6 +339,9 @@ def do_ring_attention(
         output = ringattn_context_parallel_tnd_general(
             q, k, v, head_num, cp_para, softmax_scale, attn_mask, dropout_p, shapes=seq_split_lens
         )
+    elif is_causal and fa_layout.upper() == "TND" and packed_local_ends is not None:
+        cp_para["packed_local_ends"] = packed_local_ends
+        output = ringattn_context_parallel(q, k, v, head_num, cp_para, softmax_scale, attn_mask, dropout_p)
     elif is_causal and fa_layout.upper() == "TND":
         raise NotImplementedError(f"Ring Attention TND layout not support causal mask now.")
     else:
@@ -330,6 +350,32 @@ def do_ring_attention(
         )
 
     return output
+
+
+def _dhp_packed_causal_attention(query, key, value, padded_lengths, context, scale, dropout):
+    """QKV arrive as one BNSD row; each sample owns its own local zigzag slice."""
+    degree = context.size
+    alignment = 2 * degree if degree > 1 else 1
+    if not padded_lengths or any(type(length) is not int or length <= 0 or length % alignment
+                                 for length in padded_lengths):
+        raise ValueError("DHP packed segments must have positive CP-aligned lengths")
+    local_ends = tuple(accumulate(length // degree for length in padded_lengths))
+    if any(x.ndim != 4 or x.shape[0] != 1 or x.shape[2] != local_ends[-1] for x in (query, key, value)):
+        raise ValueError("Packed DHP boundaries must cover the single local Q/K/V row exactly")
+    q, k, v = (x[0].transpose(0, 1).contiguous() for x in (query, key, value))
+    scale = q.shape[-1] ** -0.5 if scale is None else scale
+    mask = get_attn_mask(q.device)
+    if degree == 1:
+        output = torch_npu.npu_fusion_attention(
+            q, k, v, q.shape[1], "TND", atten_mask=mask, scale=scale, keep_prob=1 - dropout,
+            sparse_mode=3, actual_seq_qlen=list(local_ends), actual_seq_kvlen=list(local_ends),
+        )[0]
+    else:
+        output = do_ring_attention(
+            q, k, v, q.shape[1], scale, True, fa_layout="TND", attn_mask=mask,
+            dropout_p=dropout, dhp_context=context, packed_local_ends=local_ends,
+        )
+    return output.unsqueeze(0), None
 
 
 def _npu_fa_chunked_varlen_attention(
@@ -437,6 +483,8 @@ def flash_attention_forward(
     total_seq_len: int = None,  # unaligned cp need this
     seq_split_lens: torch.Tensor = None,  # unaligned cp need this
     skip_flash_attn_recompute: bool = False,
+    dhp_context: Optional[DHPContext] = None,
+    dhp_segment_lengths: Optional[tuple[int, ...]] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     if kwargs.get("output_attentions", False) or kwargs.get("head_mask") is not None:
@@ -465,7 +513,10 @@ def flash_attention_forward(
 
         # Convert cumulative sequence lengths to list format for NPU API.
         # (For ring cp, cu_seqlens info in seq_split_lens)
-        if not dist.is_initialized() or not (get_parallel_state().is_ring_enable() and seq_split_lens is not None):
+        if dhp_context is None and (
+            not dist.is_initialized()
+            or not (get_parallel_state().is_ring_enable() and seq_split_lens is not None)
+        ):
             cu_seq_lens_q, cu_seq_lens_k, input_layout = _convert_cu_seq_lens(
                 cu_seq_lens_q,
                 cu_seq_lens_k,
@@ -510,15 +561,36 @@ def flash_attention_forward(
         else:
             target_dtype = next(layer for layer in module.modules() if isinstance(layer, torch.nn.Linear)).weight.dtype
 
-    # Instead of relying on the value set in the module directly, we use the is_causal passed in kwargs if it is presented
+    # Respect the caller's causal setting when supplied.
     is_causal = kwargs.pop("is_causal", None)
     if is_causal is None:
         is_causal = module.is_causal
 
+    if dhp_segment_lengths is not None and dhp_context is None:
+        raise ValueError("Packed DHP segments require an explicit DHP context")
+    if dhp_context is not None:
+        if not (
+            is_causal and ring_in_bnsd and input_layout.upper() == "BNSD"
+            and attention_mask is None
+            and cu_seq_lens_q is None and cu_seq_lens_k is None and seq_split_lens is None
+        ):
+            raise ValueError("DHP FlashAttention requires causal BNSD input with explicit DHP boundaries.")
+        if chunk_layer_args is not None or skip_flash_attn_recompute or getattr(module, "_qk_clip_enabled", False):
+            raise ValueError("DHP FlashAttention does not support chunk-layer caching, FA reuse, or QK-Clip.")
+        if sliding_window is not None or softcap is not None:
+            raise ValueError("DHP FlashAttention does not support sliding-window attention or softcap.")
+        if dhp_segment_lengths is not None:
+            if not use_npu_fusion_fa:
+                raise NotImplementedError("DHP packed FlashAttention requires Ascend fused attention")
+            return _dhp_packed_causal_attention(query, key, value, dhp_segment_lengths, dhp_context, scaling, dropout)
+
     # Modification: ============= CONTEXT PARALLEL (CP) =============
-    ps = get_parallel_state()
-    is_ulysses_enabled = ps.is_ulysses_enable() if dist.is_initialized() else False
-    is_ring_enabled = ps.is_ring_enable() if dist.is_initialized() else False
+    ps = get_parallel_state() if dhp_context is None else None
+    is_ulysses_enabled = ps is not None and dist.is_initialized() and ps.is_ulysses_enable()
+    if dhp_context is None:
+        is_ring_enabled = ps.is_ring_enable() if dist.is_initialized() else False
+    else:
+        is_ring_enabled = dhp_context.size > 1
     if chunk_layer_args is not None:
         if ps.is_kvallgather_enable():
             raise ValueError("FA chunk_layer with KV AllGather context parallelism is not implemented")
@@ -697,6 +769,7 @@ def flash_attention_forward(
             metric_sink=_make_qk_clip_metric_sink(
                 module, valid_tokens=qk_clip_valid_tokens, gather_ulysses=is_ulysses_enabled
             ),
+            dhp_context=dhp_context,
         )  # Output in sbh or tnd layout
 
         # Convert back to original layout: BSND or 1TND
@@ -717,7 +790,7 @@ def flash_attention_forward(
         # the ulysses group only (packed_data_*_with_cp) -- it is replicated across the
         # kvallgather group and gathered back to full before merging into the text stream,
         # so it stays on the plain Ulysses path below.
-        is_kvallgather_enabled = ps.is_kvallgather_enable() if dist.is_initialized() else False
+        is_kvallgather_enabled = ps is not None and dist.is_initialized() and ps.is_kvallgather_enable()
         is_kvag = is_kvallgather_enabled and not skip_ulysses and is_causal
         # packed varlen under kvag: gather-full-Q exact mode (set by kv_all_gather_attention_qkv)
         _kvag_varlen = False

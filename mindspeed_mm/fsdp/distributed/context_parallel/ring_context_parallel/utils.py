@@ -14,30 +14,36 @@
 # limitations under the License.
 import os
 from functools import lru_cache
+from itertools import accumulate
 
 import torch
 import torch_npu
 import torch.distributed as dist
-import numpy as np
 from einops import rearrange
 
 from mindspeed_mm.fsdp.distributed.parallel_state import get_parallel_state
 
 
 @lru_cache(maxsize=8)
-def get_selection_indices_for_tnd_softmax_update(t, n, sub_seq_len):
-    full_indices = list(range(t * n))
-    cur_seq_start_idx = 0
+def get_selection_indices_for_tnd_softmax_update(t, n, sub_seq_len, device=None):
+    full_indices = torch.arange(t * n, device=device)
     indices = []
     seq_start = 0
     for seq_len in sub_seq_len:
-        for i in range(n):
-            start = seq_start + seq_len * 2 * i + seq_len
-            end = seq_start + seq_len * 2 * (i + 1)
-            indices.extend(full_indices[start:end])
-        seq_start += seq_len * n * 2
+        end = seq_start + seq_len * n * 2
+        # Kernel statistics for one segment are ordered [head, token].
+        segment = full_indices[seq_start:end].view(n, 2 * seq_len)
+        indices.append(segment[:, seq_len:].reshape(-1))
+        seq_start = end
 
-    return torch.tensor(indices)
+    return torch.cat(indices)
+
+
+@lru_cache(maxsize=8)
+def _tnd_update_boundaries(lengths, device):
+    # The fused Ring update takes a leading zero; npu_fusion_attention's
+    # actual_seq_qlen instead takes only the cumulative ends.
+    return torch.tensor(tuple(accumulate(lengths, initial=0)), dtype=torch.int64, device=device)
 
 
 def flatten_softmax(x, sub_seq_len):
@@ -231,16 +237,8 @@ def forward_update(prev_attn_out, prev_softmax_max, prev_softmax_sum,
 
     # Modification: 融合算子的tnd格式需要保证D轴是64的倍数
     if layout == "TND" and cur_attn_out.shape[-1] % 64 == 0 or layout != "TND":
-        def accumulate_list(input_list):
-            """
-            借助numpy库将列表转换为numpy数组进行元素累加，再转换回列表并在开头添加0
-            """
-            np_array = np.array(input_list)
-            cumsum_result = np.cumsum(np_array)
-            return torch.tensor([0] + list(cumsum_result), dtype=torch.int64).to(prev_attn_out.device)
-
         if layout == "TND":
-            actual_seq_qlen = accumulate_list(actual_seq_qlen)
+            actual_seq_qlen = _tnd_update_boundaries(tuple(actual_seq_qlen), prev_attn_out.device)
         return npu_ring_attention_update(prev_attn_out, prev_softmax_max, prev_softmax_sum, cur_attn_out,
                                          cur_softmax_max, cur_softmax_sum, actual_seq_qlen, layout)
 

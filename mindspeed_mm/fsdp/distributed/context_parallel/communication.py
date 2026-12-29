@@ -596,12 +596,13 @@ class _KVAllGatherForwardReduceScatterBackward(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, input_: torch.Tensor, process_group: dist.ProcessGroup, dim: int, grad_scale: str = None):
+    def forward(ctx, input_: torch.Tensor, process_group: dist.ProcessGroup, dim: int, grad_scale, reduce_dtype):
         ctx.process_group = process_group
         ctx.dim = dim
         ctx.local_shape = tuple(input_.shape)
         ctx.world_size = dist.get_world_size(process_group)
         ctx.grad_scale = grad_scale
+        ctx.reduce_dtype = reduce_dtype
         if ctx.world_size == 1:
             return input_.contiguous()
         return _gather(input_, process_group, dim)
@@ -609,7 +610,11 @@ class _KVAllGatherForwardReduceScatterBackward(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         if ctx.world_size == 1:
-            return grad_output.contiguous(), None, None, None
+            return grad_output.contiguous(), None, None, None, None
+
+        input_dtype = grad_output.dtype
+        if ctx.reduce_dtype is not None:
+            grad_output = grad_output.to(ctx.reduce_dtype)
 
         # The model pads to total SP size, hence all K/V shards in this group
         # have an equal sequence length.  This is required by reduce_scatter.
@@ -636,7 +641,7 @@ class _KVAllGatherForwardReduceScatterBackward(torch.autograd.Function):
 
         if ctx.grad_scale == "down":
             grad_input = grad_input / ctx.world_size
-        return grad_input, None, None, None
+        return grad_input.to(input_dtype), None, None, None, None
 
 
 def kv_all_gather_forward_reduce_scatter_backward(
@@ -644,6 +649,7 @@ def kv_all_gather_forward_reduce_scatter_backward(
     process_group: dist.ProcessGroup,
     dim: int = 1,
     grad_scale: str = None,
+    reduce_dtype: Optional[torch.dtype] = None,
 ) -> torch.Tensor:
     """Gather K/V along ``dim`` in forward and reduce-scatter their gradients.
 
@@ -651,8 +657,9 @@ def kv_all_gather_forward_reduce_scatter_backward(
         grad_scale: ``"down"`` divides the backward gradient by the group size,
             needed when the gathered tensor is consumed identically on every
             rank (replicated forward, e.g. linear-attention layers).
+        reduce_dtype: Optional accumulation dtype for summing disjoint query contributions.
     """
-    return _KVAllGatherForwardReduceScatterBackward.apply(input_, process_group, dim, grad_scale)
+    return _KVAllGatherForwardReduceScatterBackward.apply(input_, process_group, dim, grad_scale, reduce_dtype)
 
 
 class _GatherForwardSplitBackward(torch.autograd.Function):
