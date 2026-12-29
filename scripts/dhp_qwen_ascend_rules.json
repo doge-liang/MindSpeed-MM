@@ -1,0 +1,11 @@
+{
+  "scope": "Isolated Qwen FSDP2 forward/backward, fixed vision CP1, no pipeline P2P. Ascend Level1; verify additional device operators with extract_dhp_profile.py inspect.",
+  "rules": [
+    {"process": "Ascend Hardware", "event": "(?i).*(flashattention|fusionattention|ring_?attention_?update).*", "component": "attention_compute"},
+    {"process": "Ascend Hardware", "event": "aclnn.*|RmsNorm(Grad)?|RotaryPositionEmbeddingGrad|ForeachCopy", "component": "compute"},
+    {"process": "Ascend Hardware", "event": "(?i)(event|notify|profiling|sdma|write_value)_.*|Write Value|Notify Wait|SDMA|MEMCPY_ASYNC|PLACE_HOLDER_SQE|batch_send_recvAicpuKernel|hcom_.*", "component": "ignore"},
+    {"process": "Communication", "thread": "Group .* Communication", "event": "(?i)hcom_(batchsendrecv|send|receive|recv)_.*", "component": "attention_communication"},
+    {"process": "Communication", "thread": "Group .* Communication", "event": "(?i)hcom_(allgather|reducescatter|allreduce|reduce|broadcast|barrier)_.*", "component": "ignore"},
+    {"process": "Communication", "thread": "Plane .*", "event": ".*", "component": "ignore"}
+  ]
+}
